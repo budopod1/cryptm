@@ -33,8 +33,20 @@ interface FileItem {
 
 type FSItem = DirItem | FileItem;
 
-function isEncompassed(a: DataPath, b: DataPath) {
+function isPathEncompassed(a: DataPath, b: DataPath) {
     return a.length >= b.length && b.every((val, i) => val === a[i]);
+}
+
+function commonPath(a: DataPath, b: DataPath): DataPath {
+    let common: DataPath = [];
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+        if (a[i] === b[i]) {
+            common.push(a[i]);
+        } else {
+            break;
+        }
+    }
+    return common;
 }
 
 async function loadFSItem(path: string): Promise<FSItem> {
@@ -334,7 +346,7 @@ class FileSystemBacking implements DataBacking {
     _fsEvent(eventType: string, filename: string | null) {
         // TODO: make path more specific
         let path: DataPath = [];
-        if (this._selfUpdated.some(ignored => isEncompassed(path, ignored))) {
+        if (this._selfUpdated.some(ignored => isPathEncompassed(path, ignored))) {
             return;
         }
         void this.knownUpdateCallback?.(path);
@@ -567,6 +579,57 @@ class CacheProxy implements DataProxy {
     }
 }
 
+class DebouncerProxy implements DataProxy {
+    events = new EventDispatcher();
+
+    upstream: DataSource;
+
+    debounceTime: number;
+
+    _timeout: ReturnType<typeof setTimeout> | null = null;
+    _path: DataPath | null = null;
+    
+    constructor(upstream: DataSource, debounceTime: number=200) {
+        this.upstream = upstream;
+        this.upstream.events.users.push(this);
+        this.debounceTime = debounceTime;
+    }
+
+    getStatus(): SourceStatus {
+        return this.upstream.getStatus();
+    }
+
+    async initialize(data: SData): Promise<void> {
+        await this.upstream.initialize(data);
+    }
+
+    async getData(path: DataPath): Promise<SData> {
+        return await this.upstream.getData(path);
+    }
+
+    async setData(path: DataPath, value: SData): Promise<void> {
+        await this.upstream.setData(path, value);
+    }
+
+    async knownUpdate(path: DataPath): Promise<boolean> {
+        if (this._timeout !== null) {
+            clearTimeout(this._timeout);
+            this._timeout = null;
+        }
+        if (this._path === null) {
+            this._path = path;
+        } else {
+            this._path = commonPath(this._path, path);
+        }
+        this._timeout = setTimeout((() => {
+            this._timeout = null;
+            void this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, this._path);
+            this._path = null;
+        }).bind(this), this.debounceTime);
+        return true;
+    }
+}
+
 class ToSingleFileProxy extends WrapperProxy {
     filename: string;
 
@@ -772,7 +835,8 @@ async function main() {
     let root = new DataRoot(rootBacking);
     let encrypted = new EncryptionProxy(root, "test1");
     let encryptedCache = new CacheProxy(encrypted);
-    let encryptedFile = new ToSingleFileProxy(encryptedCache, "enc1.bin");
+    let debouncedEncryptedCache = new DebouncerProxy(encryptedCache);
+    let encryptedFile = new ToSingleFileProxy(debouncedEncryptedCache, "enc1.bin");
     let secondaryBacking = new FileSystemBacking("enc1.bin", {watch: false});
     let secondarySync = new BackingSynchronizer(encryptedFile, secondaryBacking, {
         initializationSource: true
