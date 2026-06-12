@@ -28,10 +28,14 @@ interface FileItem {
     type: "file",
     name: string,
     executable: boolean,
-    content: Uint8Array
+    bytes: Uint8Array
 }
 
 type FSItem = DirItem | FileItem;
+
+function isEncompassed(a: DataPath, b: DataPath) {
+    return a.length >= b.length && b.every((val, i) => val === a[i]);
+}
 
 async function loadFSItem(path: string): Promise<FSItem> {
     let stat = await fs_promises.stat(path);
@@ -52,7 +56,7 @@ async function loadFSItem(path: string): Promise<FSItem> {
             type: "file",
             name: basename,
             executable: (stat.mode & fs_promises.constants.S_IXUSR) !== 0,
-            content: new Uint8Array(await fs_promises.readFile(path))
+            bytes: new Uint8Array(await fs_promises.readFile(path))
         };
         return fileItem;
     } else {
@@ -83,7 +87,7 @@ async function saveFSItem(path: string, item: FSItem): Promise<void> {
             saveFSItem(node_path.join(path, item.name), item)
         ));
     } else if (item.type === "file") {
-        await fs_promises.writeFile(path, item.content);
+        await fs_promises.writeFile(path, item.bytes);
         let mode = stat ? stat.mode : 0o100664;
         if (item.executable) {
             mode |= fs_promises.constants.S_IXUSR;
@@ -298,18 +302,21 @@ class FileSystemBacking implements DataBacking {
     options: {
         ephemeral: boolean,
         ignoreInitial: boolean,
-        watch: boolean
+        watch: boolean,
+        selfUpdatesTime: number
     };
 
     _diskModified: boolean = false
     _watcher: fs.FSWatcher | null = null;
+    _selfUpdated: DataPath[] = [];
 
     constructor(basePath: string, options: object={}) {
         this.basePath = basePath;
         this.options = Object.assign({}, {
             ephemeral: false,
             ignoreInitial: false,
-            watch: true
+            watch: true,
+            selfUpdatesTime: 50
         }, options);
     }
 
@@ -317,15 +324,27 @@ class FileSystemBacking implements DataBacking {
         return fs.existsSync(this.basePath);
     }
 
+    _addSelfUpdated(path: DataPath) {
+        this._selfUpdated.push(path);
+        setTimeout(() => {
+            this._selfUpdated.splice(this._selfUpdated.indexOf(path), 1);
+        }, this.options.selfUpdatesTime);
+    }
+
+    _fsEvent(eventType: string, filename: string | null) {
+        // TODO: make path more specific
+        let path: DataPath = [];
+        if (this._selfUpdated.some(ignored => isEncompassed(path, ignored))) {
+            return;
+        }
+        void this.knownUpdateCallback?.(path);
+    }
+
     _ensureWatching() {
         if (this.options.watch && this._existsOnDisk() && this._watcher === null) {
-            let knownUpdateCallback = this.knownUpdateCallback;
             this._watcher = fs.watch(
                 this.basePath, {recursive: true},
-                (eventType, filename) => {
-                    // TODO: make path more specific
-                    void knownUpdateCallback?.([]);
-                }
+                this._fsEvent.bind(this)
             );
         }
     }
@@ -357,6 +376,7 @@ class FileSystemBacking implements DataBacking {
 
     async saveData(data: SData): Promise<void> {
         this._diskModified = true;
+        this._addSelfUpdated([]);
         await saveFSItem(this.basePath, data as unknown as FSItem);
         this._ensureWatching();
     }
@@ -556,17 +576,17 @@ class ToSingleFileProxy extends WrapperProxy {
     }
 
     async _toUpstream(data: SData): Promise<SData> {
-        let content = (data as unknown as FileItem).content;
-        return deserializeToStoredData(content);
+        let bytes = (data as unknown as FileItem).bytes;
+        return deserializeToStoredData(bytes);
     }
 
     async _fromUpstream(data: SData): Promise<SData> {
-        let content = serializeStoredData(data);
-        return {type: "file", name: this.filename, executable: false, content};
+        let bytes = serializeStoredData(data);
+        return {type: "file", name: this.filename, executable: false, bytes};
     }
 
     _fromUpstreamPath(path: DataPath): DataPath | null {
-        return ["content", ...path];
+        return ["bytes", ...path];
     }
 }
 
@@ -768,6 +788,8 @@ async function main() {
     await root.end();
 
     console.log("end");
+
+    rl.close();
 }
 
 await main();
