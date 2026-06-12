@@ -6,40 +6,39 @@ if ("crypto" in globalThis) {
     crypto = (await import("node:crypto")).webcrypto;
 }
 
-import node_path from 'node:path';
-import { argv } from 'node:process';
+import * as fs from "node:fs";
+import node_path from "node:path";
+import { argv, stdin, stdout } from "node:process";
+import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
 import * as child_process from "node:child_process";
 
 interface SaltKey {
     key: CryptoKey,
-    salt: Uint8Array<ArrayBuffer>
+    salt: Uint8Array
 }
 
-/*
-interface FSItem {
-    name: string
-}
-
-interface DirItem extends FSItem {
+interface DirItem {
+    type: "dir",
+    name: string,
     contents: FSItem[]
 }
 
-interface FileItem extends FSItem {
+interface FileItem {
+    type: "file",
+    name: string,
     executable: boolean,
     content: Uint8Array
 }
 
-interface JSONWBuffers {
-    str: string,
-    buffers: Uint8Array[]
-}
+type FSItem = DirItem | FileItem;
 
 async function loadFSItem(path: string): Promise<FSItem> {
     let stat = await fs_promises.stat(path);
     let basename = node_path.basename(path);
     if (stat.isDirectory()) {
         let dirItem: DirItem = {
+            type: "dir",
             name: basename,
             contents: await Promise.all(
                 (await fs_promises.readdir(path)).map(
@@ -50,9 +49,10 @@ async function loadFSItem(path: string): Promise<FSItem> {
         return dirItem;
     } else if (stat.isFile()) {
         let fileItem: FileItem = {
+            type: "file",
             name: basename,
-            executable: (stat.mode & fs_promises.constants.X_OK) != 0,
-            content: await fs_promises.readFile(path)
+            executable: (stat.mode & fs_promises.constants.S_IXUSR) !== 0,
+            content: new Uint8Array(await fs_promises.readFile(path))
         };
         return fileItem;
     } else {
@@ -60,63 +60,38 @@ async function loadFSItem(path: string): Promise<FSItem> {
     }
 }
 
-function serializeWithBuffers(item: any): JSONWBuffers {
-    let buffers: Uint8Array[] = [];
-    return {
-        str: JSON.stringify(item, (key, value) => {
-            if (value instanceof Uint8Array) {
-                buffers.push(value);
-                return buffers.length - 1;
+async function saveFSItem(path: string, item: FSItem): Promise<void> {
+    let basename = node_path.basename(path);
+    if (basename !== item.name) {
+        throw new Error(`Differing basenames expected: ${basename} and ${item.name}`);
+    }
+    let stat;
+    try {
+        stat = await fs_promises.stat(path);
+    } catch {/* the file cannot be found */}
+    if (item.type === "dir") {
+        if (stat === undefined) {
+            await fs_promises.mkdir(path);
+        }
+        let childNames = item.contents.map(item => item.name);
+        await Promise.all((await fs_promises.readdir(path)).map(async name => {
+            if (!childNames.includes(name)) {
+                await fs_promises.rm(node_path.join(path, name), {recursive: true});
             }
-            return value;
-        }),
-        buffers: buffers
-    };
-}
-*/
-
-async function getKey(password: string, salt: Uint8Array<ArrayBuffer> | null=null): Promise<SaltKey> {
-    // https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey#pbkdf2_derive_aes_key_from_password
-    let encoded = new TextEncoder().encode(password);
-    let baseKey = await crypto.subtle.importKey(
-        "raw", encoded, {name: "PBKDF2"},
-        false, ["deriveBits", "deriveKey"]
-    );
-    if (salt === null) {
-        salt = crypto.getRandomValues(new Uint8Array(16));
+        }));
+        await Promise.all(item.contents.map(item => 
+            saveFSItem(node_path.join(path, item.name), item)
+        ));
+    } else if (item.type === "file") {
+        await fs_promises.writeFile(path, item.content);
+        let mode = stat ? stat.mode : 0o100664;
+        if (item.executable) {
+            mode |= fs_promises.constants.S_IXUSR;
+        } else {
+            mode &= ~fs_promises.constants.S_IXUSR;
+        }
+        await fs_promises.chmod(path, mode);
     }
-    let derivedKey = await crypto.subtle.deriveKey(
-        {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
-        baseKey, {"name": "AES-GCM", "length": 256},
-        false, ["encrypt", "decrypt"]
-    );
-    return {key: derivedKey, salt: salt};
-}
-
-async function doEncryptFile(src: string, password: string, dest: string) {
-    let key = await getKey(password);
-    let cleartext = await fs_promises.readFile(src);
-    let iv = crypto.getRandomValues(new Uint8Array(16));
-    let cyphertext = await crypto.subtle.encrypt(
-        {name: "AES-GCM", iv}, key.key, cleartext
-    );
-    let fulldata = Buffer.concat([key.salt, iv, Buffer.from(cyphertext)]);
-    await fs_promises.writeFile(dest, fulldata);
-}
-
-async function doDecryptFile(src: string, password: string, dest: string) {
-    let fulldata = await fs_promises.readFile(src);
-    if (fulldata.length < 32) {
-        throw new Error("File not long enough")
-    }
-    let salt = fulldata.subarray(0, 16);
-    let iv = fulldata.subarray(16, 32);
-    let cyphertext = fulldata.subarray(32);
-    let key = await getKey(password, salt);
-    let cleartext = await crypto.subtle.decrypt(
-        {name: "AES-GCM", iv: iv}, key.key, cyphertext
-    );
-    await fs_promises.writeFile(dest, Buffer.from(cleartext));
 }
 
 async function shredFile(file: string): Promise<void> {
@@ -132,18 +107,667 @@ async function shredFile(file: string): Promise<void> {
     });
 }
 
-async function main() {
-    let [opt, ...rest] = argv.slice(2);
-    if (opt === "encrypt") {
-        let [src, key, dest] = rest;
-        await doEncryptFile(src, key, dest);
-        await shredFile(src);
-    } else if (opt == "decrypt") {
-        let [src, key, dest] = rest;
-        await doDecryptFile(src, key, dest);
-    } else {
-        throw new Error(`Invalid operation ${opt}`);
+async function shredRecursive(path: string): Promise<void> {
+    let stat;
+    try {
+        stat = await fs_promises.stat(path);
+    } catch {
+        // does not exist
+        return;
     }
+    if (stat.isDirectory()) {
+        await Promise.all(
+            (await fs_promises.readdir(path)).map(
+                filename => shredRecursive(node_path.join(path, filename))
+            )
+        );
+        await fs_promises.rmdir(path);
+    } else if (stat.isFile()) {
+        await shredFile(path);
+    } else {
+        throw new Error(`Cannot shred FS item ${path}`);
+    }
+}
+
+async function getKey(password: string, salt: Uint8Array<ArrayBuffer> | null=null): Promise<SaltKey> {
+    // https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey#pbkdf2_derive_aes_key_from_password
+    let encoded = new TextEncoder().encode(password);
+    let baseKey = await crypto.subtle.importKey(
+        "raw", encoded, {name: "PBKDF2"},
+        false, ["deriveBits", "deriveKey"]
+    );
+    if (salt === null) {
+        salt = crypto.getRandomValues(new Uint8Array(16));
+    }
+    let derivedKey = await crypto.subtle.deriveKey(
+        {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
+        baseKey, {name: "AES-GCM", length: 256},
+        false, ["encrypt", "decrypt"]
+    );
+    return {key: derivedKey, salt};
+}
+
+async function encryptBytes(cleartext: Uint8Array, password: string): Promise<Uint8Array<ArrayBuffer>> {
+    let key = await getKey(password);
+    let iv = crypto.getRandomValues(new Uint8Array(16));
+    let cyphertext = await crypto.subtle.encrypt(
+        {name: "AES-GCM", iv}, key.key, Buffer.from(cleartext)
+    );
+    let fulldata = Buffer.concat([key.salt, iv, Buffer.from(cyphertext)]);
+    return new Uint8Array(fulldata);
+}
+
+async function decryptBytes(fulldata: Uint8Array<ArrayBuffer>, password: string): Promise<Uint8Array<ArrayBuffer>> {
+    if (fulldata.length < 32) {
+        throw new Error("Data not long enough")
+    }
+    let salt = fulldata.subarray(0, 16);
+    let iv = fulldata.subarray(16, 32);
+    let cyphertext = fulldata.subarray(32);
+    let key = await getKey(password, salt);
+    return new Uint8Array(await crypto.subtle.decrypt(
+        {name: "AES-GCM", iv}, key.key, cyphertext
+    ));
+}
+
+type SData = {[key: string]: SData} | SData[] | string | number | boolean | null | Uint8Array; 
+type DataPath = (string | number)[];
+
+function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
+    let totalLen = arrays.map(array => array.length).reduce((a, b) => a + b, 0);
+    let result = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let array of arrays) {
+        result.set(array, offset);
+        offset += array.length;
+    }
+    return result;
+}
+
+function numberTo4Bytes(num: number): Uint8Array<ArrayBuffer> {
+    let uint32array = new Uint32Array([num]);
+    return new Uint8Array(uint32array.buffer);
+}
+
+function numberFrom4Bytes(bytes: Uint8Array): number {
+    return new Uint32Array(bytes.subarray(0, 4))[0];
+}
+
+function serializeStoredData(data: SData): Uint8Array<ArrayBuffer> {
+    let buffers: Uint8Array[] = [];
+    let str = JSON.stringify(data, (key, value) => {
+        if (value instanceof Uint8Array) {
+            buffers.push(value);
+            return {_buffer: buffers.length - 1};
+        }
+        return value;
+    });
+    let strBytes = new TextEncoder().encode(str);
+    let arrays: Uint8Array[] = [numberTo4Bytes(strBytes.length), strBytes];
+    for (let buffer of buffers) {
+        arrays.push(numberTo4Bytes(buffer.length));
+        arrays.push(buffer);
+    }
+    return mergeUint8Arrays(arrays);
+}
+
+function deserializeToStoredData(serialized: Uint8Array): SData {
+    let rest = serialized;
+    let buffers: Uint8Array[] = [];
+    while (rest.length > 0) {
+        let bufferLen = numberFrom4Bytes(rest);
+        let buffer = rest.subarray(4, 4 + bufferLen);
+        buffers.push(buffer)
+        rest = rest.subarray(4 + bufferLen);
+    }
+    let str = new TextDecoder().decode(buffers.shift());
+    return JSON.parse(str, (key, value) => {
+        if (typeof value == "object" && value != null) {
+            if (value._buffer !== undefined) {
+                return buffers[value._buffer];
+            }
+        }
+        return value;
+    });
+}
+
+enum SourceStatus {
+    UNINIT,
+    INIT
+}
+
+enum BubbleMode {
+    NO_BUBBLE,
+    CHILD_FIRST,
+    CHILD_AFTER
+}
+
+class EventDispatcher {
+    users: {[key: string]: any, events?: EventDispatcher}[] = [];
+
+    async call(method: string, bubbling: BubbleMode, ...args: any[]): Promise<void> {
+        for (let user of this.users) {
+            if (bubbling === BubbleMode.CHILD_FIRST && user.events !== undefined) {
+                await user.events.call(method, bubbling, ...args);
+            }
+            if (method in user) {
+                let stopPropagation: boolean = await user[method](...args);
+                if (stopPropagation) continue;
+            }
+            if (bubbling === BubbleMode.CHILD_AFTER && user.events !== undefined) {
+                await user.events.call(method, bubbling, ...args);
+            }
+        }
+    }
+}
+
+interface DataBacking {
+    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null;
+    getStatus(): SourceStatus;
+    loadData(): Promise<SData>;
+    saveData(data: SData): Promise<void>;
+    start?(): Promise<void>;
+    end?(): Promise<void>;
+}
+
+class MemoryDataBacking implements DataBacking {
+    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+
+    data: SData | undefined;
+
+    getStatus(): SourceStatus {
+        return this.data === undefined ? SourceStatus.UNINIT : SourceStatus.INIT;
+    }
+
+    async loadData(): Promise<SData> {
+        if (this.data === undefined) {
+            throw new Error("MemoryDataBacking has not been initialized");
+        }
+        return this.data;
+    }
+
+    async saveData(data: SData): Promise<void> {
+        this.data = data;
+    }
+}
+
+class FileSystemBacking implements DataBacking {
+    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+
+    basePath: string;
+    options: {
+        ephemeral: boolean,
+        ignoreInitial: boolean,
+        watch: boolean
+    };
+
+    _diskModified: boolean = false
+    _watcher: fs.FSWatcher | null = null;
+
+    constructor(basePath: string, options: object={}) {
+        this.basePath = basePath;
+        this.options = Object.assign({}, {
+            ephemeral: false,
+            ignoreInitial: false,
+            watch: true
+        }, options);
+    }
+
+    _existsOnDisk(): boolean {
+        return fs.existsSync(this.basePath);
+    }
+
+    _ensureWatching() {
+        if (this.options.watch && this._existsOnDisk() && this._watcher === null) {
+            let knownUpdateCallback = this.knownUpdateCallback;
+            this._watcher = fs.watch(
+                this.basePath, {recursive: true},
+                (eventType, filename) => {
+                    // TODO: make path more specific
+                    void knownUpdateCallback?.([]);
+                }
+            );
+        }
+    }
+
+    async start(): Promise<void> {
+        this._ensureWatching();
+    }
+
+    async end(): Promise<void> {
+        if (this._watcher !== null) {
+            this._watcher.close();
+        }
+        if (this.options.ephemeral) {
+            await shredRecursive(this.basePath);
+        }
+    }
+
+    getStatus(): SourceStatus {
+        if (this.options.ignoreInitial) {
+            return this._diskModified ? SourceStatus.INIT : SourceStatus.UNINIT;
+        } else {
+            return this._existsOnDisk() ? SourceStatus.INIT : SourceStatus.UNINIT;
+        }
+    }
+
+    async loadData(): Promise<SData> {
+        return await loadFSItem(this.basePath) as unknown as SData;
+    }
+
+    async saveData(data: SData): Promise<void> {
+        this._diskModified = true;
+        await saveFSItem(this.basePath, data as unknown as FSItem);
+        this._ensureWatching();
+    }
+}
+
+interface DataSource {
+    events: EventDispatcher;
+    start?(): Promise<boolean>;
+    end?(): Promise<boolean>;
+    getStatus(): SourceStatus;
+    initialize(data: SData): Promise<void>;
+    getData(path: DataPath): Promise<SData>;
+    setData(path: DataPath, value: SData): Promise<void>;
+}
+
+interface DataUser {
+    upstream: DataSource;
+    start?(): Promise<boolean>;
+    end?(): Promise<boolean>;
+    knownUpdate?(path: DataPath): Promise<boolean>;
+}
+
+type DataProxy = DataSource & DataUser;
+
+function getDataWithPath(data: SData, path: DataPath): SData {
+    for (let component of path) {
+        // @ts-ignore
+        data = data[component];
+    }
+    return data;
+}
+
+function alterDataWithPath(data: SData, path: DataPath, value: SData): SData {
+    if (path.length === 0) return value;
+    let base = getDataWithPath(data, path.slice(0, -1));
+    // @ts-ignore
+    base[path.at(-1)] = value;
+    return data;
+}
+
+async function encryptData(data: SData, key: string): Promise<SData> {
+    let serialized = serializeStoredData(data);
+    return await encryptBytes(serialized, key);
+}
+
+async function decryptData(data: SData, key: string): Promise<SData> {
+    let decrypted = await decryptBytes(new Uint8Array(data as Uint8Array), key);
+    return deserializeToStoredData(decrypted);
+}
+
+abstract class WrapperProxy implements DataProxy {
+    events = new EventDispatcher();
+
+    upstream: DataSource;
+
+    constructor(upstream: DataSource) {
+        this.upstream = upstream;
+        upstream.events.users.push(this);
+    }
+
+    getStatus(): SourceStatus {
+        return this.upstream.getStatus();
+    }
+
+    abstract _toUpstream(data: SData): Promise<SData>;
+
+    abstract _fromUpstream(data: SData): Promise<SData>;
+
+    _fromUpstreamPath(path: DataPath): DataPath | null {
+        return [];
+    }
+
+    async initialize(data: SData): Promise<void> {
+        await this.upstream.initialize(await this._toUpstream(data));
+    }
+
+    async getData(path: DataPath): Promise<SData> {
+        let fullData = await this._fromUpstream(await this.upstream.getData([]));
+        return getDataWithPath(fullData, path);
+    }
+
+    async setData(path: DataPath, value: SData): Promise<void> {
+        if (path.length === 0) {
+            await this.upstream.setData([], await this._toUpstream(value));
+        } else {
+            let fullData = await this._fromUpstream(await this.upstream.getData([]));
+            let newData = alterDataWithPath(fullData, path, value);
+            await this.upstream.setData([], await this._toUpstream(newData));
+        }
+    }
+
+    async knownUpdate(path: DataPath): Promise<boolean> {
+        let newPath = this._fromUpstreamPath(path);
+        if (newPath !== null) {
+            await this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, newPath);
+        }
+        return true;
+    }
+}
+
+class EncryptionProxy extends WrapperProxy {
+    key: string;
+
+    constructor(upstream: DataSource, key: string) {
+        super(upstream);
+        this.key = key;
+    }
+
+    _toUpstream(data: SData): Promise<SData> {
+        return decryptData(data, this.key);
+    }
+
+    _fromUpstream(data: SData): Promise<SData> {
+        return encryptData(data, this.key);
+    }
+}
+
+class DecryptionProxy extends WrapperProxy {
+    key: string;
+
+    constructor(upstream: DataSource, key: string) {
+        super(upstream);
+        this.key = key;
+    }
+
+    _toUpstream(data: SData): Promise<SData> {
+        return encryptData(data, this.key);
+    }
+
+    _fromUpstream(data: SData): Promise<SData> {
+        return decryptData(data, this.key);
+    }
+}
+
+class CacheProxy implements DataProxy {
+    events = new EventDispatcher();
+
+    upstream: DataSource;
+    data: SData = null;
+    dirty: boolean = true;
+    options: {
+        useCacheForWrites: boolean
+    };
+
+    constructor(upstream: DataSource, options: object={}) {
+        this.upstream = upstream;
+        upstream.events.users.push(this);
+        this.options = Object.assign({}, {
+            useCacheForWrites: true
+        }, options);
+    }
+
+    getStatus(): SourceStatus {
+        return this.upstream.getStatus();
+    }
+
+    async initialize(data: SData): Promise<void> {
+        await this.upstream.initialize(data);
+    }
+
+    async _ensureCleanData(): Promise<void> {
+        if (this.dirty) {
+            this.data = await this.upstream.getData([]);
+            this.dirty = false;
+        }
+    }
+
+    async getData(path: DataPath): Promise<SData> {
+        await this._ensureCleanData();
+        return getDataWithPath(this.data, path);
+    }
+
+    async setData(path: DataPath, value: SData): Promise<void> {
+        if (this.options.useCacheForWrites) {
+            await this._ensureCleanData();
+            let newData = alterDataWithPath(this.data, path, value);
+            this.dirty = true;
+            await this.upstream.setData([], newData);
+        } else {
+            this.dirty = true;
+            await this.upstream.setData(path, value);
+        }
+    }
+    
+    async knownUpdate(path: DataPath): Promise<boolean> {
+        this.dirty = true;
+        return false;
+    }
+}
+
+class ToSingleFileProxy extends WrapperProxy {
+    filename: string;
+
+    constructor(upstream: DataSource, filename: string) {
+        super(upstream);
+        this.filename = filename;
+    }
+
+    async _toUpstream(data: SData): Promise<SData> {
+        let content = (data as unknown as FileItem).content;
+        return deserializeToStoredData(content);
+    }
+
+    async _fromUpstream(data: SData): Promise<SData> {
+        let content = serializeStoredData(data);
+        return {type: "file", name: this.filename, executable: false, content};
+    }
+
+    _fromUpstreamPath(path: DataPath): DataPath | null {
+        return ["content", ...path];
+    }
+}
+
+class BackingSynchronizer implements DataUser {
+    upstream: DataSource;
+
+    backing: DataBacking;
+    options: {
+        initializationSource: boolean,
+        saveOnUpdate: boolean,
+        saveOnEnd: boolean
+    };
+
+    constructor(upstream: DataSource, backing: DataBacking, options: object={}) {
+        this.upstream = upstream;
+        this.backing = backing;
+        this.options = Object.assign({}, {
+            initializationSource: false,
+            saveOnUpdate: true,
+            saveOnEnd: true
+        }, options);
+        this.upstream.events.users.push(this);
+    }
+
+    async start(): Promise<boolean> {
+        await this.backing.start?.();
+        if (this.options.initializationSource
+            && this.upstream.getStatus() === SourceStatus.UNINIT
+            && this.backing.getStatus() === SourceStatus.INIT) {
+            let data = await this.backing.loadData();
+            await this.upstream.initialize(data);
+        }
+        return true;
+    }
+
+    async end(): Promise<boolean> {
+        if (this.upstream.getStatus() === SourceStatus.INIT && this.options.saveOnEnd) {
+            await this.backing.saveData(await this.upstream.getData([]));
+        }
+        await this.backing.end?.();
+        return true;
+    }
+
+    async knownUpdate(path: DataPath): Promise<boolean> {
+        if (this.options.saveOnUpdate) {
+            await this.backing.saveData(await this.upstream.getData([]));
+        }
+        return true;
+    }
+}
+
+class DefaultInitializer implements DataUser {
+    upstream: DataSource;
+
+    value: SData;
+
+    constructor(upstream: DataSource, value: SData) {
+        this.upstream = upstream;
+        upstream.events.users.push(this);
+        this.value = value;
+    }
+
+    async start(): Promise<boolean> {
+        if (this.upstream.getStatus() == SourceStatus.UNINIT) {
+            await this.upstream.initialize(this.value);
+        }
+        return false;
+    }
+}
+
+class DataRoot implements DataSource {
+    events = new EventDispatcher();
+
+    backing: DataBacking;
+    options: {
+        endingUpdate: boolean
+    };
+
+    _startFinished: boolean = false;
+
+    constructor(backing: DataBacking, options: object={}) {
+        this.backing = backing;
+        backing.knownUpdateCallback = this.triggerKnownUpdate.bind(this);
+        this.options = Object.assign({}, {
+            endingUpdate: false
+        }, options);
+    }
+    
+    async triggerKnownUpdate(path: DataPath): Promise<void> {
+        await this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, path);
+    }
+
+    async start(): Promise<boolean> {
+        await this.backing.start?.();
+        await this.events.call("start", BubbleMode.CHILD_AFTER);
+        if (this.getStatus() === SourceStatus.INIT) {
+            await this.triggerKnownUpdate([]);
+        }
+        this._startFinished = true;
+        return false;
+    }
+
+    async end(): Promise<boolean> {
+        if (this.options.endingUpdate && this.getStatus() === SourceStatus.INIT) {
+            await this.triggerKnownUpdate([]);
+        }
+        await this.events.call("end", BubbleMode.CHILD_FIRST);
+        await this.backing.end?.();
+        return false;
+    }
+
+    getStatus(): SourceStatus {
+        return this.backing.getStatus();
+    }
+
+    async initialize(data: SData): Promise<void> {
+        if (this.backing.getStatus() !== SourceStatus.UNINIT) {
+            throw new Error("Cannot initialize DataRoot with initialized DataBacking");
+        }
+        await this.backing.saveData(data);
+        if (this._startFinished) {
+            await this.triggerKnownUpdate([]);
+        }
+    }
+
+    async getData(path: DataPath): Promise<SData> {
+        let data = await this.backing.loadData();
+        return getDataWithPath(data, path);
+    }
+
+    async setData(path: DataPath, value: SData): Promise<void> {
+        let ogData = await this.backing.loadData();
+        let newData = alterDataWithPath(ogData, path, value);
+        await this.backing.saveData(newData);
+        await this.triggerKnownUpdate(path);
+    }
+}
+
+/*
+async function doEncryptFile(src: string, password: string, dest: string): Promise<void> {
+    let key = await getKey(password);
+    let cleartext = await fs_promises.readFile(src);
+    let iv = crypto.getRandomValues(new Uint8Array(16));
+    let cyphertext = await crypto.subtle.encrypt(
+        {name: "AES-GCM", iv}, key.key, cleartext
+    );
+    let fulldata = Buffer.concat([key.salt, iv, Buffer.from(cyphertext)]);
+    await fs_promises.writeFile(dest, fulldata);
+}
+
+async function doDecryptFile(src: string, password: string, dest: string): Promise<void> {
+    let fulldata = await fs_promises.readFile(src);
+    if (fulldata.length < 32) {
+        throw new Error("File not long enough")
+    }
+    let salt = fulldata.subarray(0, 16);
+    let iv = fulldata.subarray(16, 32);
+    let cyphertext = fulldata.subarray(32);
+    let key = await getKey(password, salt);
+    let cleartext = await crypto.subtle.decrypt(
+        {name: "AES-GCM", iv: iv}, key.key, cyphertext
+    );
+    await fs_promises.writeFile(dest, Buffer.from(cleartext));
+}
+*/
+
+async function main() {
+    // let [opt, ...rest] = argv.slice(2);
+    // if (opt === "encrypt") {
+    //     let [src, key, dest] = rest;
+    //     await doEncryptFile(src, key, dest);
+    //     await shredFile(src);
+    // } else if (opt == "decrypt") {
+    //     let [src, key, dest] = rest;
+    //     await doDecryptFile(src, key, dest);
+    // } else {
+    //     throw new Error(`Invalid operation ${opt}`);
+    // }
+
+    let rl = readlinePromises.createInterface({input: stdin, output: stdout});
+
+    let rootBacking = new FileSystemBacking("primary", {ephemeral: true, ignoreInitial: true});
+    let root = new DataRoot(rootBacking);
+    let encrypted = new EncryptionProxy(root, "test1");
+    let encryptedCache = new CacheProxy(encrypted);
+    let encryptedFile = new ToSingleFileProxy(encryptedCache, "enc1.bin");
+    let secondaryBacking = new FileSystemBacking("enc1.bin", {watch: false});
+    let secondarySync = new BackingSynchronizer(encryptedFile, secondaryBacking, {
+        initializationSource: true
+    });
+    let defaultInit = new DefaultInitializer(root, {
+        type: "dir", name: "primary", contents: []
+    });
+
+    await root.start();
+
+    await rl.question("press enter to exit... ");
+
+    await root.end();
+
+    console.log("end");
 }
 
 await main();
