@@ -21,7 +21,7 @@ interface SaltKey {
 interface DirItem {
     type: "dir",
     name: string,
-    contents: FSItem[]
+    contents: {[key: string]: FSItem}
 }
 
 interface FileItem {
@@ -53,14 +53,14 @@ async function loadFSItem(path: string): Promise<FSItem> {
     let stat = await fs_promises.stat(path);
     let basename = node_path.basename(path);
     if (stat.isDirectory()) {
+        let contents: {[key: string]: FSItem} = {};
+        await Promise.all((await fs_promises.readdir(path)).map(async filename => {
+            contents[filename] = await loadFSItem(node_path.join(path, filename));
+        }));
         let dirItem: DirItem = {
             type: "dir",
             name: basename,
-            contents: await Promise.all(
-                (await fs_promises.readdir(path)).map(
-                    filename => loadFSItem(node_path.join(path, filename))
-                )
-            )
+            contents
         };
         return dirItem;
     } else if (stat.isFile()) {
@@ -89,14 +89,14 @@ async function saveFSItem(path: string, item: FSItem): Promise<void> {
         if (stat === undefined) {
             await fs_promises.mkdir(path);
         }
-        let childNames = item.contents.map(item => item.name);
+        let childNames = Object.keys(item.contents);
         await Promise.all((await fs_promises.readdir(path)).map(async name => {
             if (!childNames.includes(name)) {
                 await fs_promises.rm(node_path.join(path, name), {recursive: true});
             }
         }));
-        await Promise.all(item.contents.map(item => 
-            saveFSItem(node_path.join(path, item.name), item)
+        await Promise.all(Object.entries(item.contents).map(([name, item]) => 
+            saveFSItem(node_path.join(path, name), item)
         ));
     } else if (item.type === "file") {
         await fs_promises.writeFile(path, item.bytes);
@@ -842,7 +842,7 @@ async function main() {
         initializationSource: true
     });
     let defaultInit = new DefaultInitializer(root, {
-        type: "dir", name: "primary", contents: []
+        type: "dir", name: "primary", contents: {}
     });
 
     await root.start();
