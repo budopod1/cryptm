@@ -420,8 +420,6 @@ class FileSystemBacking implements DataBacking {
 
 interface DataSource {
     events: EventDispatcher;
-    start?(): Promise<boolean>;
-    end?(): Promise<boolean>;
     getStatus(): SourceStatus;
     initialize(data: SData): Promise<void>;
     getData(path: DataPath): Promise<SData>;
@@ -431,6 +429,8 @@ interface DataSource {
 interface DataUser {
     upstream: DataSource;
     start?(): Promise<boolean>;
+    init?(): Promise<boolean>;
+    preEnd?(): Promise<boolean>;
     end?(): Promise<boolean>;
     knownUpdate?(path: DataPath): Promise<boolean>;
 }
@@ -554,14 +554,16 @@ class CacheProxy implements DataProxy {
     data: SData = null;
     dirty: boolean = true;
     options: {
-        useCacheForWrites: boolean
+        useCacheForWrites: boolean,
+        clearAtEnd: boolean
     };
 
     constructor(upstream: DataSource, options: object={}) {
         this.upstream = upstream;
         upstream.events.users.push(this);
         this.options = Object.assign({}, {
-            useCacheForWrites: true
+            useCacheForWrites: true,
+            clearAtEnd: true
         }, options);
     }
 
@@ -595,6 +597,13 @@ class CacheProxy implements DataProxy {
             this.dirty = true;
             await this.upstream.setData(path, value);
         }
+    }
+
+    async preEnd(): Promise<boolean> {
+        if (this.options.clearAtEnd) {
+            this.dirty = true;
+        }
+        return false;
     }
     
     async knownUpdate(path: DataPath): Promise<boolean> {
@@ -683,8 +692,9 @@ class BackingSynchronizer implements DataUser {
     backing: DataBacking;
     options: {
         initializationSource: boolean,
+        saveOnInit: boolean,
         saveOnUpdate: boolean,
-        saveOnEnd: boolean
+        saveAtEnd: boolean
     };
 
     constructor(upstream: DataSource, backing: DataBacking, options: object={}) {
@@ -692,8 +702,9 @@ class BackingSynchronizer implements DataUser {
         this.backing = backing;
         this.options = Object.assign({}, {
             initializationSource: false,
+            saveOnInit: true,
             saveOnUpdate: true,
-            saveOnEnd: true
+            saveAtEnd: true
         }, options);
         this.upstream.events.users.push(this);
     }
@@ -709,10 +720,21 @@ class BackingSynchronizer implements DataUser {
         return true;
     }
 
-    async end(): Promise<boolean> {
-        if (this.upstream.getStatus() === SourceStatus.INIT && this.options.saveOnEnd) {
+    async init(): Promise<boolean> {
+        if (this.options.saveOnInit) {
             await this.backing.saveData([], await this.upstream.getData([]));
         }
+        return true;
+    }
+
+    async preEnd(): Promise<boolean> {
+        if (this.options.saveAtEnd) {
+            await this.backing.saveData([], await this.upstream.getData([]));
+        }
+        return true;
+    }
+
+    async end(): Promise<boolean> {
         await this.backing.end?.();
         return true;
     }
@@ -751,18 +773,12 @@ class DataRoot implements DataSource {
     events = new EventDispatcher();
 
     backing: DataBacking;
-    options: {
-        endingUpdate: boolean
-    };
 
     _startFinished: boolean = false;
 
-    constructor(backing: DataBacking, options: object={}) {
+    constructor(backing: DataBacking) {
         this.backing = backing;
         backing.knownUpdateCallback = this.triggerKnownUpdate.bind(this);
-        this.options = Object.assign({}, {
-            endingUpdate: false
-        }, options);
     }
     
     async triggerKnownUpdate(path: DataPath): Promise<void> {
@@ -773,15 +789,15 @@ class DataRoot implements DataSource {
         await this.backing.start?.();
         await this.events.call("start", BubbleMode.CHILD_AFTER);
         if (this.getStatus() === SourceStatus.INIT) {
-            await this.triggerKnownUpdate([]);
+            await this.events.call("init", BubbleMode.CHILD_AFTER);
         }
         this._startFinished = true;
         return false;
     }
 
     async end(): Promise<boolean> {
-        if (this.options.endingUpdate && this.getStatus() === SourceStatus.INIT) {
-            await this.triggerKnownUpdate([]);
+        if (this.getStatus() === SourceStatus.INIT) {
+            await this.events.call("preEnd", BubbleMode.CHILD_AFTER);
         }
         await this.events.call("end", BubbleMode.CHILD_FIRST);
         await this.backing.end?.();
@@ -798,7 +814,7 @@ class DataRoot implements DataSource {
         }
         await this.backing.saveData([], data);
         if (this._startFinished) {
-            await this.triggerKnownUpdate([]);
+            await this.events.call("init", BubbleMode.CHILD_AFTER);
         }
     }
 
@@ -812,52 +828,14 @@ class DataRoot implements DataSource {
     }
 }
 
-/*
-async function doEncryptFile(src: string, password: string, dest: string): Promise<void> {
-    let key = await getKey(password);
-    let cleartext = await fs_promises.readFile(src);
-    let iv = crypto.getRandomValues(new Uint8Array(16));
-    let cyphertext = await crypto.subtle.encrypt(
-        {name: "AES-GCM", iv}, key.key, cleartext
-    );
-    let fulldata = Buffer.concat([key.salt, iv, Buffer.from(cyphertext)]);
-    await fs_promises.writeFile(dest, fulldata);
-}
-
-async function doDecryptFile(src: string, password: string, dest: string): Promise<void> {
-    let fulldata = await fs_promises.readFile(src);
-    if (fulldata.length < 32) {
-        throw new Error("File not long enough")
-    }
-    let salt = fulldata.subarray(0, 16);
-    let iv = fulldata.subarray(16, 32);
-    let cyphertext = fulldata.subarray(32);
-    let key = await getKey(password, salt);
-    let cleartext = await crypto.subtle.decrypt(
-        {name: "AES-GCM", iv: iv}, key.key, cyphertext
-    );
-    await fs_promises.writeFile(dest, Buffer.from(cleartext));
-}
-*/
-
 async function main() {
-    // let [opt, ...rest] = argv.slice(2);
-    // if (opt === "encrypt") {
-    //     let [src, key, dest] = rest;
-    //     await doEncryptFile(src, key, dest);
-    //     await shredFile(src);
-    // } else if (opt == "decrypt") {
-    //     let [src, key, dest] = rest;
-    //     await doDecryptFile(src, key, dest);
-    // } else {
-    //     throw new Error(`Invalid operation ${opt}`);
-    // }
+    let password = argv[2] || "defaulttestkey";
 
     let rl = readlinePromises.createInterface({input: stdin, output: stdout});
 
-    let rootBacking = new FileSystemBacking("primary", {ephemeral: true, ignoreInitial: true});
+    let rootBacking = new FileSystemBacking("testdata", {ephemeral: true, ignoreInitial: true});
     let root = new DataRoot(rootBacking);
-    let encrypted = new EncryptionProxy(root, "test1");
+    let encrypted = new EncryptionProxy(root, password);
     let encryptedCache = new CacheProxy(encrypted);
     let debouncedEncryptedCache = new DebouncerProxy(encryptedCache);
     let encryptedFile = new ToSingleFileProxy(debouncedEncryptedCache, "enc1.bin");
@@ -866,7 +844,7 @@ async function main() {
         initializationSource: true
     });
     let defaultInit = new DefaultInitializer(root, {
-        type: "dir", name: "primary", contents: {}
+        type: "dir", name: "testdata", contents: {}
     });
 
     await root.start();
