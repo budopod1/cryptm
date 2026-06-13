@@ -201,12 +201,13 @@ function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
 }
 
 function numberTo4Bytes(num: number): Uint8Array<ArrayBuffer> {
-    let uint32array = new Uint32Array([num]);
-    return new Uint8Array(uint32array.buffer);
+    let result = new Uint8Array(4);
+    new DataView(result.buffer, 0, 4).setUint32(0, num);
+    return result;
 }
 
 function numberFrom4Bytes(bytes: Uint8Array): number {
-    return new Uint32Array(bytes.subarray(0, 4))[0];
+    return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
 }
 
 function serializeStoredData(data: SData): Uint8Array<ArrayBuffer> {
@@ -280,8 +281,8 @@ class EventDispatcher {
 interface DataBacking {
     knownUpdateCallback: ((path: DataPath) => Promise<void>) | null;
     getStatus(): SourceStatus;
-    loadData(): Promise<SData>;
-    saveData(data: SData): Promise<void>;
+    loadData(path: DataPath): Promise<SData>;
+    saveData(path: DataPath, value: SData): Promise<void>;
     start?(): Promise<void>;
     end?(): Promise<void>;
 }
@@ -295,15 +296,16 @@ class MemoryDataBacking implements DataBacking {
         return this.data === undefined ? SourceStatus.UNINIT : SourceStatus.INIT;
     }
 
-    async loadData(): Promise<SData> {
+    async loadData(path: DataPath): Promise<SData> {
         if (this.data === undefined) {
             throw new Error("MemoryDataBacking has not been initialized");
         }
-        return this.data;
+        return getDataWithPath(this.data, path);
     }
 
-    async saveData(data: SData): Promise<void> {
-        this.data = data;
+    async saveData(path: DataPath, value: SData): Promise<void> {
+        // @ts-ignore
+        this.data = alterDataWithPath(this.data, path, value);
     }
 }
 
@@ -344,12 +346,15 @@ class FileSystemBacking implements DataBacking {
     }
 
     _fsEvent(eventType: string, filename: string | null) {
-        // TODO: make path more specific
-        let path: DataPath = [];
-        if (this._selfUpdated.some(ignored => isPathEncompassed(path, ignored))) {
+        let dataPath: DataPath = [];
+        if (filename !== null) {
+            let relPath = node_path.relative(node_path.dirname(this.basePath), filename);
+            dataPath = relPath.split(node_path.sep);
+        }
+        if (this._selfUpdated.some(ignored => isPathEncompassed(dataPath, ignored))) {
             return;
         }
-        void this.knownUpdateCallback?.(path);
+        void this.knownUpdateCallback?.(dataPath);
     }
 
     _ensureWatching() {
@@ -382,14 +387,33 @@ class FileSystemBacking implements DataBacking {
         }
     }
 
-    async loadData(): Promise<SData> {
-        return await loadFSItem(this.basePath) as unknown as SData;
+    _reducePath(dataPath: DataPath, filePath: string): [DataPath, DataPath, string] {
+        let dirDataPath: DataPath = [];
+        while (dataPath[0] === "contents" && dataPath.length >= 2) {
+            dataPath.shift(); // remove the "contents"
+            let name = dataPath.shift() as string;
+            filePath = node_path.join(filePath, name);
+            dirDataPath.push("contents", name);
+        }
+        return [dataPath, dirDataPath, filePath];
     }
 
-    async saveData(data: SData): Promise<void> {
+    async loadData(path: DataPath): Promise<SData> {
+        let [subPath, _, filePath] = this._reducePath(path, this.basePath);
+        let data = await loadFSItem(filePath) as unknown as SData;
+        return getDataWithPath(data, subPath);
+    }
+
+    async saveData(path: DataPath, value: SData): Promise<void> {
         this._diskModified = true;
-        this._addSelfUpdated([]);
-        await saveFSItem(this.basePath, data as unknown as FSItem);
+        let [subPath, dirDataPath, filePath] = this._reducePath(path, this.basePath);
+        this._addSelfUpdated(dirDataPath);
+        let dirData: SData = value;
+        if (subPath.length > 0) {
+            let oldData = await this.loadData(dirDataPath);
+            dirData = alterDataWithPath(oldData, subPath, value);
+        }
+        await saveFSItem(filePath, dirData as unknown as FSItem);
         this._ensureWatching();
     }
 }
@@ -679,7 +703,7 @@ class BackingSynchronizer implements DataUser {
         if (this.options.initializationSource
             && this.upstream.getStatus() === SourceStatus.UNINIT
             && this.backing.getStatus() === SourceStatus.INIT) {
-            let data = await this.backing.loadData();
+            let data = await this.backing.loadData([]);
             await this.upstream.initialize(data);
         }
         return true;
@@ -687,7 +711,7 @@ class BackingSynchronizer implements DataUser {
 
     async end(): Promise<boolean> {
         if (this.upstream.getStatus() === SourceStatus.INIT && this.options.saveOnEnd) {
-            await this.backing.saveData(await this.upstream.getData([]));
+            await this.backing.saveData([], await this.upstream.getData([]));
         }
         await this.backing.end?.();
         return true;
@@ -695,7 +719,10 @@ class BackingSynchronizer implements DataUser {
 
     async knownUpdate(path: DataPath): Promise<boolean> {
         if (this.options.saveOnUpdate) {
-            await this.backing.saveData(await this.upstream.getData([]));
+            let updatePath = path;
+            if (this.backing.getStatus() == SourceStatus.UNINIT) updatePath = [];
+            let updateData = await this.upstream.getData(updatePath);
+            await this.backing.saveData(updatePath, updateData);
         }
         return true;
     }
@@ -769,21 +796,18 @@ class DataRoot implements DataSource {
         if (this.backing.getStatus() !== SourceStatus.UNINIT) {
             throw new Error("Cannot initialize DataRoot with initialized DataBacking");
         }
-        await this.backing.saveData(data);
+        await this.backing.saveData([], data);
         if (this._startFinished) {
             await this.triggerKnownUpdate([]);
         }
     }
 
-    async getData(path: DataPath): Promise<SData> {
-        let data = await this.backing.loadData();
-        return getDataWithPath(data, path);
+    getData(path: DataPath): Promise<SData> {
+        return this.backing.loadData(path);
     }
 
     async setData(path: DataPath, value: SData): Promise<void> {
-        let ogData = await this.backing.loadData();
-        let newData = alterDataWithPath(ogData, path, value);
-        await this.backing.saveData(newData);
+        await this.backing.saveData(path, value);
         await this.triggerKnownUpdate(path);
     }
 }
