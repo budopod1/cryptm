@@ -189,6 +189,15 @@ function commonPath(a: DataPath, b: DataPath): DataPath {
     return common;
 }
 
+function dataPathFromFSPath(base: string, path: string): DataPath {
+    let relPath = node_path.relative(node_path.dirname(base), path);
+    if (relPath.startsWith("..") || relPath === "") return [];
+    return relPath
+        .split(node_path.sep)
+        .filter(part => part !== ".")
+        .flatMap(part => ["contents", part]);
+}
+
 function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
     let totalLen = arrays.map(array => array.length).reduce((a, b) => a + b, 0);
     let result = new Uint8Array(totalLen);
@@ -348,8 +357,11 @@ class FileSystemBacking implements DataBacking {
     _fsEvent(eventType: string, filename: string | null) {
         let dataPath: DataPath = [];
         if (filename !== null) {
-            let relPath = node_path.relative(node_path.dirname(this.basePath), filename);
-            dataPath = relPath.split(node_path.sep);
+            let actionPath = filename;
+            if (eventType === "rename") {
+                actionPath = node_path.dirname(actionPath);
+            }
+            dataPath = dataPathFromFSPath(this.basePath, actionPath);
         }
         if (this._selfUpdated.some(ignored => isPathEncompassed(dataPath, ignored))) {
             return;
@@ -833,7 +845,7 @@ async function runCLI(root: DataRoot): Promise<void> {
 
     await root.start();
     
-    await rl.question("press enter to exit... ");
+    await rl.question("press enter to exit...\n");
 
     await root.end();
 
@@ -855,6 +867,7 @@ export {
     DataPath,
     isPathEncompassed,
     commonPath,
+    dataPathFromFSPath,
     mergeUint8Arrays,
     numberTo4Bytes,
     numberFrom4Bytes,
