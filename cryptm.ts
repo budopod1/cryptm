@@ -493,9 +493,9 @@ function alterDataWithPath(data: SData, path: DataPath, value: SData): SData {
     return data;
 }
 
-async function encryptData(data: SData, key: string): Promise<SData> {
+function encryptData(data: SData, key: string): Promise<SData> {
     let serialized = serializeStoredData(data);
-    return await encryptBytes(serialized, key);
+    return encryptBytes(serialized, key);
 }
 
 async function decryptData(data: SData, key: string): Promise<SData> {
@@ -672,16 +672,16 @@ class DebouncerProxy implements DataProxy {
         return this.upstream.getStatus();
     }
 
-    async initialize(data: SData): Promise<void> {
-        await this.upstream.initialize(data);
+    initialize(data: SData): Promise<void> {
+        return this.upstream.initialize(data);
     }
 
-    async getData(path: DataPath): Promise<SData> {
-        return await this.upstream.getData(path);
+    getData(path: DataPath): Promise<SData> {
+        return this.upstream.getData(path);
     }
 
-    async setData(path: DataPath, value: SData): Promise<void> {
-        await this.upstream.setData(path, value);
+    setData(path: DataPath, value: SData): Promise<void> {
+        return this.upstream.setData(path, value);
     }
 
     async knownUpdate(path: DataPath): Promise<boolean> {
@@ -821,8 +821,8 @@ class DataRoot implements DataSource {
         backing.knownUpdateCallback = this.triggerKnownUpdate.bind(this);
     }
     
-    async triggerKnownUpdate(path: DataPath): Promise<void> {
-        await this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, path);
+    triggerKnownUpdate(path: DataPath): Promise<void> {
+        return this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, path);
     }
 
     async start(): Promise<boolean> {
