@@ -258,8 +258,8 @@ function deserializeToStoredData(serialized: Uint8Array): SData {
 }
 
 enum SourceStatus {
-    UNINIT,
-    INIT
+    UNINIT = "uninit",
+    INIT = "init"
 }
 
 enum BubbleMode {
@@ -289,7 +289,7 @@ class EventDispatcher {
 
 interface DataBacking {
     knownUpdateCallback: ((path: DataPath) => Promise<void>) | null;
-    getStatus(): SourceStatus;
+    getStatus(): Promise<SourceStatus>;
     loadData(path: DataPath): Promise<SData>;
     saveData(path: DataPath, value: SData): Promise<void>;
     start?(): Promise<void>;
@@ -301,7 +301,7 @@ class MemoryDataBacking implements DataBacking {
 
     data: SData | undefined;
 
-    getStatus(): SourceStatus {
+    async getStatus(): Promise<SourceStatus> {
         return this.data === undefined ? SourceStatus.UNINIT : SourceStatus.INIT;
     }
 
@@ -391,7 +391,7 @@ class FileSystemBacking implements DataBacking {
         }
     }
 
-    getStatus(): SourceStatus {
+    async getStatus(): Promise<SourceStatus> {
         if (this.options.ignoreInitial) {
             return this._diskModified ? SourceStatus.INIT : SourceStatus.UNINIT;
         } else {
@@ -430,9 +430,37 @@ class FileSystemBacking implements DataBacking {
     }
 }
 
+class HTTPClientBacking implements DataBacking {
+    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+
+    baseURL: string;
+
+    constructor(baseURL: string) {
+        this.baseURL = baseURL;
+    }
+
+    async getStatus(): Promise<SourceStatus> {
+        let response = await fetch(this.baseURL + "/status");
+        return (await response.text()) as SourceStatus;
+    }
+
+    async loadData(path: DataPath): Promise<SData> {
+        let params = new URLSearchParams({path: JSON.stringify(path)});
+        let response = await fetch(this.baseURL + "/get?" + params.toString());
+        let bytes = new Uint8Array(await response.arrayBuffer());
+        return deserializeToStoredData(bytes);
+    }
+
+    async saveData(path: DataPath, value: SData): Promise<void> {
+        let params = new URLSearchParams({path: JSON.stringify(path)});
+        let body = serializeStoredData(value);
+        await fetch(this.baseURL + "/set?" + params.toString(), {body});
+    }
+}
+
 interface DataSource {
     events: EventDispatcher;
-    getStatus(): SourceStatus;
+    getStatus(): Promise<SourceStatus>;
     initialize(data: SData): Promise<void>;
     getData(path: DataPath): Promise<SData>;
     setData(path: DataPath, value: SData): Promise<void>;
@@ -485,7 +513,7 @@ abstract class WrapperProxy implements DataProxy {
         upstream.events.users.push(this);
     }
 
-    getStatus(): SourceStatus {
+    getStatus(): Promise<SourceStatus> {
         return this.upstream.getStatus();
     }
 
@@ -579,7 +607,7 @@ class CacheProxy implements DataProxy {
         }, options);
     }
 
-    getStatus(): SourceStatus {
+    getStatus(): Promise<SourceStatus> {
         return this.upstream.getStatus();
     }
 
@@ -640,7 +668,7 @@ class DebouncerProxy implements DataProxy {
         this.debounceTime = debounceTime;
     }
 
-    getStatus(): SourceStatus {
+    getStatus(): Promise<SourceStatus> {
         return this.upstream.getStatus();
     }
 
@@ -724,8 +752,8 @@ class BackingSynchronizer implements DataUser {
     async start(): Promise<boolean> {
         await this.backing.start?.();
         if (this.options.initializationSource
-            && this.upstream.getStatus() === SourceStatus.UNINIT
-            && this.backing.getStatus() === SourceStatus.INIT) {
+            && await this.upstream.getStatus() === SourceStatus.UNINIT
+            && await this.backing.getStatus() === SourceStatus.INIT) {
             let data = await this.backing.loadData([]);
             await this.upstream.initialize(data);
         }
@@ -754,7 +782,7 @@ class BackingSynchronizer implements DataUser {
     async knownUpdate(path: DataPath): Promise<boolean> {
         if (this.options.saveOnUpdate) {
             let updatePath = path;
-            if (this.backing.getStatus() == SourceStatus.UNINIT) updatePath = [];
+            if (await this.backing.getStatus() == SourceStatus.UNINIT) updatePath = [];
             let updateData = await this.upstream.getData(updatePath);
             await this.backing.saveData(updatePath, updateData);
         }
@@ -774,7 +802,7 @@ class DefaultInitializer implements DataUser {
     }
 
     async start(): Promise<boolean> {
-        if (this.upstream.getStatus() == SourceStatus.UNINIT) {
+        if (await this.upstream.getStatus() == SourceStatus.UNINIT) {
             await this.upstream.initialize(this.value);
         }
         return false;
@@ -800,7 +828,7 @@ class DataRoot implements DataSource {
     async start(): Promise<boolean> {
         await this.backing.start?.();
         await this.events.call("start", BubbleMode.CHILD_AFTER);
-        if (this.getStatus() === SourceStatus.INIT) {
+        if (await this.getStatus() === SourceStatus.INIT) {
             await this.events.call("init", BubbleMode.CHILD_AFTER);
         }
         this._startFinished = true;
@@ -808,7 +836,7 @@ class DataRoot implements DataSource {
     }
 
     async end(): Promise<boolean> {
-        if (this.getStatus() === SourceStatus.INIT) {
+        if (await this.getStatus() === SourceStatus.INIT) {
             await this.events.call("preEnd", BubbleMode.CHILD_AFTER);
         }
         await this.events.call("end", BubbleMode.CHILD_FIRST);
@@ -816,12 +844,12 @@ class DataRoot implements DataSource {
         return false;
     }
 
-    getStatus(): SourceStatus {
+    getStatus(): Promise<SourceStatus> {
         return this.backing.getStatus();
     }
 
     async initialize(data: SData): Promise<void> {
-        if (this.backing.getStatus() !== SourceStatus.UNINIT) {
+        if (await this.backing.getStatus() !== SourceStatus.UNINIT) {
             throw new Error("Cannot initialize DataRoot with initialized DataBacking");
         }
         await this.backing.saveData([], data);
