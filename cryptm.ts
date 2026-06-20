@@ -169,15 +169,15 @@ async function decryptBytes(fulldata: Uint8Array<ArrayBuffer>, password: string)
     ));
 }
 
-type SData = {[key: string]: SData} | SData[] | string | number | boolean | null | Uint8Array; 
-type DataPath = (string | number)[];
+type MData = {[key: string]: MData} | MData[] | string | number | boolean | null | Uint8Array; 
+type MPath = (string | number)[];
 
-function isPathEncompassed(a: DataPath, b: DataPath) {
+function isPathEncompassed(a: MPath, b: MPath) {
     return a.length >= b.length && b.every((val, i) => val === a[i]);
 }
 
-function commonPath(a: DataPath, b: DataPath): DataPath {
-    let common: DataPath = [];
+function commonPath(a: MPath, b: MPath): MPath {
+    let common: MPath = [];
     for (let i = 0; i < Math.min(a.length, b.length); i++) {
         if (a[i] === b[i]) {
             common.push(a[i]);
@@ -188,7 +188,7 @@ function commonPath(a: DataPath, b: DataPath): DataPath {
     return common;
 }
 
-function dataPathFromFSPath(base: string, path: string): DataPath {
+function dataPathFromFSPath(base: string, path: string): MPath {
     let relPath = node_path.relative(node_path.dirname(base), path);
     if (relPath.startsWith("..") || relPath === "") return [];
     return relPath
@@ -218,7 +218,7 @@ function numberFrom4Bytes(bytes: Uint8Array): number {
     return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
 }
 
-function serializeStoredData(data: SData): Uint8Array<ArrayBuffer> {
+function serializeStoredData(data: MData): Uint8Array<ArrayBuffer> {
     let buffers: Uint8Array[] = [];
     let str = JSON.stringify(data, (key, value) => {
         if (value instanceof Uint8Array) {
@@ -236,7 +236,7 @@ function serializeStoredData(data: SData): Uint8Array<ArrayBuffer> {
     return mergeUint8Arrays(arrays);
 }
 
-function deserializeToStoredData(serialized: Uint8Array): SData {
+function deserializeToStoredData(serialized: Uint8Array): MData {
     let rest = serialized;
     let buffers: Uint8Array[] = [];
     while (rest.length > 0) {
@@ -287,38 +287,38 @@ class EventDispatcher {
 }
 
 interface DataBacking {
-    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null;
+    knownUpdateCallback: ((path: MPath) => Promise<void>) | null;
     getStatus(): Promise<SourceStatus>;
-    loadData(path: DataPath): Promise<SData>;
-    saveData(path: DataPath, value: SData): Promise<void>;
+    loadData(path: MPath): Promise<MData>;
+    saveData(path: MPath, value: MData): Promise<void>;
     start?(): Promise<void>;
     end?(): Promise<void>;
 }
 
 class MemoryDataBacking implements DataBacking {
-    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
 
-    data: SData | undefined;
+    data: MData | undefined;
 
     async getStatus(): Promise<SourceStatus> {
         return this.data === undefined ? SourceStatus.UNINIT : SourceStatus.INIT;
     }
 
-    async loadData(path: DataPath): Promise<SData> {
+    async loadData(path: MPath): Promise<MData> {
         if (this.data === undefined) {
             throw new Error("MemoryDataBacking has not been initialized");
         }
         return getDataWithPath(this.data, path);
     }
 
-    async saveData(path: DataPath, value: SData): Promise<void> {
+    async saveData(path: MPath, value: MData): Promise<void> {
         // @ts-ignore
         this.data = alterDataWithPath(this.data, path, value);
     }
 }
 
 class FileSystemBacking implements DataBacking {
-    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     basePath: string;
     options: {
@@ -330,7 +330,7 @@ class FileSystemBacking implements DataBacking {
 
     _diskModified: boolean = false
     _watcher: fs.FSWatcher | null = null;
-    _selfUpdated: DataPath[] = [];
+    _selfUpdated: MPath[] = [];
 
     constructor(basePath: string, options: object={}) {
         this.basePath = basePath;
@@ -346,7 +346,7 @@ class FileSystemBacking implements DataBacking {
         return fs.existsSync(this.basePath);
     }
 
-    _addSelfUpdated(path: DataPath) {
+    _addSelfUpdated(path: MPath) {
         this._selfUpdated.push(path);
         setTimeout(() => {
             this._selfUpdated.splice(this._selfUpdated.indexOf(path), 1);
@@ -354,7 +354,7 @@ class FileSystemBacking implements DataBacking {
     }
 
     _fsEvent(eventType: string, filename: string | null) {
-        let dataPath: DataPath = [];
+        let dataPath: MPath = [];
         if (filename !== null) {
             let actionPath = filename;
             if (eventType === "rename") {
@@ -398,8 +398,8 @@ class FileSystemBacking implements DataBacking {
         }
     }
 
-    _reducePath(dataPath: DataPath, filePath: string): [DataPath, DataPath, string] {
-        let dirDataPath: DataPath = [];
+    _reducePath(dataPath: MPath, filePath: string): [MPath, MPath, string] {
+        let dirDataPath: MPath = [];
         dataPath = [...dataPath];
         while (dataPath[0] === "contents" && dataPath.length >= 2) {
             dataPath.shift(); // remove the "contents"
@@ -410,17 +410,17 @@ class FileSystemBacking implements DataBacking {
         return [dataPath, dirDataPath, filePath];
     }
 
-    async loadData(path: DataPath): Promise<SData> {
+    async loadData(path: MPath): Promise<MData> {
         let [subPath, _, filePath] = this._reducePath(path, this.basePath);
-        let data = await loadFSItem(filePath) as unknown as SData;
+        let data = await loadFSItem(filePath) as unknown as MData;
         return getDataWithPath(data, subPath);
     }
 
-    async saveData(path: DataPath, value: SData): Promise<void> {
+    async saveData(path: MPath, value: MData): Promise<void> {
         this._diskModified = true;
         let [subPath, dirDataPath, filePath] = this._reducePath(path, this.basePath);
         this._addSelfUpdated(dirDataPath);
-        let dirData: SData = value;
+        let dirData: MData = value;
         if (subPath.length > 0) {
             let oldData = await this.loadData(dirDataPath);
             dirData = alterDataWithPath(oldData, subPath, value);
@@ -431,7 +431,7 @@ class FileSystemBacking implements DataBacking {
 }
 
 class HTTPClientBacking implements DataBacking {
-    knownUpdateCallback: ((path: DataPath) => Promise<void>) | null = null;
+    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     baseURL: string;
 
@@ -444,14 +444,14 @@ class HTTPClientBacking implements DataBacking {
         return (await response.text()) as SourceStatus;
     }
 
-    async loadData(path: DataPath): Promise<SData> {
+    async loadData(path: MPath): Promise<MData> {
         let params = new URLSearchParams({path: JSON.stringify(path)});
         let response = await fetch(this.baseURL + "/get?" + params.toString());
         let bytes = new Uint8Array(await response.arrayBuffer());
         return deserializeToStoredData(bytes);
     }
 
-    async saveData(path: DataPath, value: SData): Promise<void> {
+    async saveData(path: MPath, value: MData): Promise<void> {
         let params = new URLSearchParams({path: JSON.stringify(path)});
         let body = serializeStoredData(value);
         await fetch(this.baseURL + "/set?" + params.toString(), {
@@ -463,9 +463,9 @@ class HTTPClientBacking implements DataBacking {
 interface DataSource {
     events: EventDispatcher;
     getStatus(): Promise<SourceStatus>;
-    initialize(data: SData): Promise<void>;
-    getData(path: DataPath): Promise<SData>;
-    setData(path: DataPath, value: SData): Promise<void>;
+    initialize(data: MData): Promise<void>;
+    getData(path: MPath): Promise<MData>;
+    setData(path: MPath, value: MData): Promise<void>;
 }
 
 interface DataUser {
@@ -474,12 +474,12 @@ interface DataUser {
     init?(): Promise<boolean>;
     preEnd?(): Promise<boolean>;
     end?(): Promise<boolean>;
-    knownUpdate?(path: DataPath): Promise<boolean>;
+    knownUpdate?(path: MPath): Promise<boolean>;
 }
 
 type DataProxy = DataSource & DataUser;
 
-function getDataWithPath(data: SData, path: DataPath): SData {
+function getDataWithPath(data: MData, path: MPath): MData {
     for (let component of path) {
         // @ts-ignore
         data = data[component];
@@ -487,7 +487,7 @@ function getDataWithPath(data: SData, path: DataPath): SData {
     return data;
 }
 
-function alterDataWithPath(data: SData, path: DataPath, value: SData): SData {
+function alterDataWithPath(data: MData, path: MPath, value: MData): MData {
     if (path.length === 0) return value;
     let base = getDataWithPath(data, path.slice(0, -1));
     // @ts-ignore
@@ -495,12 +495,12 @@ function alterDataWithPath(data: SData, path: DataPath, value: SData): SData {
     return data;
 }
 
-function encryptData(data: SData, key: string): Promise<SData> {
+function encryptData(data: MData, key: string): Promise<MData> {
     let serialized = serializeStoredData(data);
     return encryptBytes(serialized, key);
 }
 
-async function decryptData(data: SData, key: string): Promise<SData> {
+async function decryptData(data: MData, key: string): Promise<MData> {
     let decrypted = await decryptBytes(new Uint8Array(data as Uint8Array), key);
     return deserializeToStoredData(decrypted);
 }
@@ -519,24 +519,24 @@ abstract class WrapperProxy implements DataProxy {
         return this.upstream.getStatus();
     }
 
-    abstract _toUpstream(data: SData): Promise<SData>;
+    abstract _toUpstream(data: MData): Promise<MData>;
 
-    abstract _fromUpstream(data: SData): Promise<SData>;
+    abstract _fromUpstream(data: MData): Promise<MData>;
 
-    _fromUpstreamPath(path: DataPath): DataPath | null {
+    _fromUpstreamPath(path: MPath): MPath | null {
         return [];
     }
 
-    async initialize(data: SData): Promise<void> {
+    async initialize(data: MData): Promise<void> {
         await this.upstream.initialize(await this._toUpstream(data));
     }
 
-    async getData(path: DataPath): Promise<SData> {
+    async getData(path: MPath): Promise<MData> {
         let fullData = await this._fromUpstream(await this.upstream.getData([]));
         return getDataWithPath(fullData, path);
     }
 
-    async setData(path: DataPath, value: SData): Promise<void> {
+    async setData(path: MPath, value: MData): Promise<void> {
         if (path.length === 0) {
             await this.upstream.setData([], await this._toUpstream(value));
         } else {
@@ -546,7 +546,7 @@ abstract class WrapperProxy implements DataProxy {
         }
     }
 
-    async knownUpdate(path: DataPath): Promise<boolean> {
+    async knownUpdate(path: MPath): Promise<boolean> {
         let newPath = this._fromUpstreamPath(path);
         if (newPath !== null) {
             await this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, newPath);
@@ -563,11 +563,11 @@ class EncryptionProxy extends WrapperProxy {
         this.key = key;
     }
 
-    _toUpstream(data: SData): Promise<SData> {
+    _toUpstream(data: MData): Promise<MData> {
         return decryptData(data, this.key);
     }
 
-    _fromUpstream(data: SData): Promise<SData> {
+    _fromUpstream(data: MData): Promise<MData> {
         return encryptData(data, this.key);
     }
 }
@@ -580,11 +580,11 @@ class DecryptionProxy extends WrapperProxy {
         this.key = key;
     }
 
-    _toUpstream(data: SData): Promise<SData> {
+    _toUpstream(data: MData): Promise<MData> {
         return encryptData(data, this.key);
     }
 
-    _fromUpstream(data: SData): Promise<SData> {
+    _fromUpstream(data: MData): Promise<MData> {
         return decryptData(data, this.key);
     }
 }
@@ -593,7 +593,7 @@ class CacheProxy implements DataProxy {
     events = new EventDispatcher();
 
     upstream: DataSource;
-    data: SData = null;
+    data: MData = null;
     dirty: boolean = true;
     options: {
         useCacheForWrites: boolean,
@@ -613,7 +613,7 @@ class CacheProxy implements DataProxy {
         return this.upstream.getStatus();
     }
 
-    async initialize(data: SData): Promise<void> {
+    async initialize(data: MData): Promise<void> {
         await this.upstream.initialize(data);
     }
 
@@ -624,12 +624,12 @@ class CacheProxy implements DataProxy {
         }
     }
 
-    async getData(path: DataPath): Promise<SData> {
+    async getData(path: MPath): Promise<MData> {
         await this._ensureCleanData();
         return getDataWithPath(this.data, path);
     }
 
-    async setData(path: DataPath, value: SData): Promise<void> {
+    async setData(path: MPath, value: MData): Promise<void> {
         if (this.options.useCacheForWrites) {
             await this._ensureCleanData();
             let newData = alterDataWithPath(this.data, path, value);
@@ -648,7 +648,7 @@ class CacheProxy implements DataProxy {
         return false;
     }
     
-    async knownUpdate(path: DataPath): Promise<boolean> {
+    async knownUpdate(path: MPath): Promise<boolean> {
         this.dirty = true;
         return false;
     }
@@ -662,7 +662,7 @@ class DebouncerProxy implements DataProxy {
     debounceTime: number;
 
     _timeout: ReturnType<typeof setTimeout> | null = null;
-    _path: DataPath | null = null;
+    _path: MPath | null = null;
     
     constructor(upstream: DataSource, debounceTime: number=200) {
         this.upstream = upstream;
@@ -674,19 +674,19 @@ class DebouncerProxy implements DataProxy {
         return this.upstream.getStatus();
     }
 
-    initialize(data: SData): Promise<void> {
+    initialize(data: MData): Promise<void> {
         return this.upstream.initialize(data);
     }
 
-    getData(path: DataPath): Promise<SData> {
+    getData(path: MPath): Promise<MData> {
         return this.upstream.getData(path);
     }
 
-    setData(path: DataPath, value: SData): Promise<void> {
+    setData(path: MPath, value: MData): Promise<void> {
         return this.upstream.setData(path, value);
     }
 
-    async knownUpdate(path: DataPath): Promise<boolean> {
+    async knownUpdate(path: MPath): Promise<boolean> {
         if (this._timeout !== null) {
             clearTimeout(this._timeout);
             this._timeout = null;
@@ -710,17 +710,17 @@ class ToSingleFileProxy extends WrapperProxy {
         super(upstream);
     }
 
-    async _toUpstream(data: SData): Promise<SData> {
+    async _toUpstream(data: MData): Promise<MData> {
         let bytes = (data as unknown as FileItem).bytes;
         return deserializeToStoredData(bytes);
     }
 
-    async _fromUpstream(data: SData): Promise<SData> {
+    async _fromUpstream(data: MData): Promise<MData> {
         let bytes = serializeStoredData(data);
         return {type: "file", executable: false, bytes};
     }
 
-    _fromUpstreamPath(path: DataPath): DataPath | null {
+    _fromUpstreamPath(path: MPath): MPath | null {
         return ["bytes", ...path];
     }
 }
@@ -778,7 +778,7 @@ class BackingSynchronizer implements DataUser {
         return true;
     }
 
-    async knownUpdate(path: DataPath): Promise<boolean> {
+    async knownUpdate(path: MPath): Promise<boolean> {
         if (this.options.saveOnUpdate) {
             let updatePath = path;
             if (await this.backing.getStatus() === SourceStatus.UNINIT) updatePath = [];
@@ -817,7 +817,7 @@ class HTTPServerSynchronizer implements DataUser {
                 this._produceResponse(res, 400, "Expected path query parameter");
                 return;
             }
-            let path: DataPath;
+            let path: MPath;
             try {
                 path = JSON.parse(params.get("path") as string);
             } catch {
@@ -832,7 +832,7 @@ class HTTPServerSynchronizer implements DataUser {
                 this._produceResponse(res, 400, "Expected path query parameter");
                 return;
             }
-            let path: DataPath;
+            let path: MPath;
             try {
                 path = JSON.parse(params.get("path") as string);
             } catch {
@@ -883,9 +883,9 @@ class HTTPServerSynchronizer implements DataUser {
 class DefaultInitializer implements DataUser {
     upstream: DataSource;
 
-    value: SData;
+    value: MData;
 
-    constructor(upstream: DataSource, value: SData) {
+    constructor(upstream: DataSource, value: MData) {
         this.upstream = upstream;
         upstream.events.users.push(this);
         this.value = value;
@@ -911,7 +911,7 @@ class DataRoot implements DataSource {
         backing.knownUpdateCallback = this.triggerKnownUpdate.bind(this);
     }
     
-    triggerKnownUpdate(path: DataPath): Promise<void> {
+    triggerKnownUpdate(path: MPath): Promise<void> {
         return this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, path);
     }
 
@@ -938,7 +938,7 @@ class DataRoot implements DataSource {
         return this.backing.getStatus();
     }
 
-    async initialize(data: SData): Promise<void> {
+    async initialize(data: MData): Promise<void> {
         if (await this.backing.getStatus() !== SourceStatus.UNINIT) {
             throw new Error("Cannot initialize DataRoot with initialized DataBacking");
         }
@@ -948,11 +948,11 @@ class DataRoot implements DataSource {
         }
     }
 
-    getData(path: DataPath): Promise<SData> {
+    getData(path: MPath): Promise<MData> {
         return this.backing.loadData(path);
     }
 
-    async setData(path: DataPath, value: SData): Promise<void> {
+    async setData(path: MPath, value: MData): Promise<void> {
         await this.backing.saveData(path, value);
         await this.triggerKnownUpdate(path);
     }
@@ -981,8 +981,8 @@ export {
     getKey,
     encryptBytes,
     decryptBytes,
-    SData,
-    DataPath,
+    MData,
+    MPath,
     isPathEncompassed,
     commonPath,
     dataPathFromFSPath,
