@@ -6,12 +6,14 @@ if ("crypto" in globalThis) {
     crypto = (await import("node:crypto")).webcrypto;
 }
 
+import http from "http";
 import * as fs from "node:fs";
 import node_path from "node:path";
 import { stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
 import * as child_process from "node:child_process";
+import { ServerResponse } from "node:http";
 
 interface SaltKey {
     key: CryptoKey,
@@ -20,13 +22,11 @@ interface SaltKey {
 
 interface DirItem {
     type: "dir",
-    name: string,
     contents: {[key: string]: FSItem}
 }
 
 interface FileItem {
     type: "file",
-    name: string,
     executable: boolean,
     bytes: Uint8Array
 }
@@ -35,7 +35,6 @@ type FSItem = DirItem | FileItem;
 
 async function loadFSItem(path: string): Promise<FSItem> {
     let stat = await fs_promises.stat(path);
-    let basename = node_path.basename(path);
     if (stat.isDirectory()) {
         let contents: {[key: string]: FSItem} = {};
         await Promise.all((await fs_promises.readdir(path)).map(async filename => {
@@ -43,14 +42,12 @@ async function loadFSItem(path: string): Promise<FSItem> {
         }));
         let dirItem: DirItem = {
             type: "dir",
-            name: basename,
             contents
         };
         return dirItem;
     } else if (stat.isFile()) {
         let fileItem: FileItem = {
             type: "file",
-            name: basename,
             executable: (stat.mode & fs_promises.constants.S_IXUSR) !== 0,
             bytes: new Uint8Array(await fs_promises.readFile(path))
         };
@@ -61,16 +58,15 @@ async function loadFSItem(path: string): Promise<FSItem> {
 }
 
 async function saveFSItem(path: string, item: FSItem): Promise<void> {
-    let basename = node_path.basename(path);
-    if (basename !== item.name) {
-        throw new Error(`Differing basenames expected: ${basename} and ${item.name}`);
-    }
     let stat;
     try {
         stat = await fs_promises.stat(path);
     } catch {/* the file cannot be found */}
     if (item.type === "dir") {
         if (stat === undefined) {
+            await fs_promises.mkdir(path);
+        } else if (!stat.isDirectory()) {
+            await fs_promises.rm(path);
             await fs_promises.mkdir(path);
         }
         let childNames = Object.keys(item.contents);
@@ -83,6 +79,9 @@ async function saveFSItem(path: string, item: FSItem): Promise<void> {
             saveFSItem(node_path.join(path, name), item)
         ));
     } else if (item.type === "file") {
+        if (stat !== undefined && !stat.isFile()) {
+            await fs_promises.rm(path, {recursive: true});
+        }
         await fs_promises.writeFile(path, item.bytes);
         let mode = stat ? stat.mode : 0o100664;
         if (item.executable) {
@@ -198,7 +197,7 @@ function dataPathFromFSPath(base: string, path: string): DataPath {
         .flatMap(part => ["contents", part]);
 }
 
-function mergeUint8Arrays(arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
+function mergeUint8Arrays(arrays: ArrayLike<number>[]): Uint8Array<ArrayBuffer> {
     let totalLen = arrays.map(array => array.length).reduce((a, b) => a + b, 0);
     let result = new Uint8Array(totalLen);
     let offset = 0;
@@ -326,7 +325,7 @@ class FileSystemBacking implements DataBacking {
         ephemeral: boolean,
         ignoreInitial: boolean,
         watch: boolean,
-        selfUpdatesTime: number
+        selfUpdatesTime: number,
     };
 
     _diskModified: boolean = false
@@ -339,7 +338,7 @@ class FileSystemBacking implements DataBacking {
             ephemeral: false,
             ignoreInitial: false,
             watch: true,
-            selfUpdatesTime: 50
+            selfUpdatesTime: 50,
         }, options);
     }
 
@@ -401,6 +400,7 @@ class FileSystemBacking implements DataBacking {
 
     _reducePath(dataPath: DataPath, filePath: string): [DataPath, DataPath, string] {
         let dirDataPath: DataPath = [];
+        dataPath = [...dataPath];
         while (dataPath[0] === "contents" && dataPath.length >= 2) {
             dataPath.shift(); // remove the "contents"
             let name = dataPath.shift() as string;
@@ -454,7 +454,9 @@ class HTTPClientBacking implements DataBacking {
     async saveData(path: DataPath, value: SData): Promise<void> {
         let params = new URLSearchParams({path: JSON.stringify(path)});
         let body = serializeStoredData(value);
-        await fetch(this.baseURL + "/set?" + params.toString(), {body});
+        await fetch(this.baseURL + "/set?" + params.toString(), {
+            body, method: "POST"
+        });
     }
 }
 
@@ -704,11 +706,8 @@ class DebouncerProxy implements DataProxy {
 }
 
 class ToSingleFileProxy extends WrapperProxy {
-    filename: string;
-
-    constructor(upstream: DataSource, filename: string) {
+    constructor(upstream: DataSource) {
         super(upstream);
-        this.filename = filename;
     }
 
     async _toUpstream(data: SData): Promise<SData> {
@@ -718,7 +717,7 @@ class ToSingleFileProxy extends WrapperProxy {
 
     async _fromUpstream(data: SData): Promise<SData> {
         let bytes = serializeStoredData(data);
-        return {type: "file", name: this.filename, executable: false, bytes};
+        return {type: "file", executable: false, bytes};
     }
 
     _fromUpstreamPath(path: DataPath): DataPath | null {
@@ -782,10 +781,101 @@ class BackingSynchronizer implements DataUser {
     async knownUpdate(path: DataPath): Promise<boolean> {
         if (this.options.saveOnUpdate) {
             let updatePath = path;
-            if (await this.backing.getStatus() == SourceStatus.UNINIT) updatePath = [];
+            if (await this.backing.getStatus() === SourceStatus.UNINIT) updatePath = [];
             let updateData = await this.upstream.getData(updatePath);
             await this.backing.saveData(updatePath, updateData);
         }
+        return true;
+    }
+}
+
+class HTTPServerSynchronizer implements DataUser {
+    upstream: DataSource;
+
+    server: http.Server;
+    options: {
+        port: number
+    };
+
+    constructor(upstream: DataSource, options: object={}) {
+        this.upstream = upstream;
+        this.upstream.events.users.push(this);
+        this.server = http.createServer(this._serveFn.bind(this));
+        this.options = Object.assign({}, {
+            port: 1912
+        }, options);
+    }
+
+    async _serveFn(req: http.IncomingMessage, res: http.ServerResponse) {
+        let url = new URL(`http://localhost/${req.url as string}`);
+        let action = url.pathname.slice(1);
+        if (action === "/status") {
+            this._produceResponse(res, 200, await this.upstream.getStatus());
+        } else if (action == "/get") {
+            let params = url.searchParams;
+            if (!params.has("path")) {
+                this._produceResponse(res, 400, "Expected path query parameter");
+                return;
+            }
+            let path: DataPath;
+            try {
+                path = JSON.parse(params.get("path") as string);
+            } catch {
+                this._produceResponse(res, 400, "Invalid path JSON");
+                return;
+            }
+            let data = await this.upstream.getData(path);
+            this._produceResponse(res, 200, serializeStoredData(data));
+        } else if (action == "/set") {
+            let params = url.searchParams;
+            if (!params.has("path")) {
+                this._produceResponse(res, 400, "Expected path query parameter");
+                return;
+            }
+            let path: DataPath;
+            try {
+                path = JSON.parse(params.get("path") as string);
+            } catch {
+                this._produceResponse(res, 400, "Invalid path JSON");
+                return;
+            }
+            let value = deserializeToStoredData(await this._getRequestBody(req));
+            await this.upstream.setData(path, value);
+            this._produceResponse(res, 200, "Success");
+        } else {
+            this._produceResponse(res, 404, "Invalid path");
+        }
+    }
+
+    _produceResponse(res: http.ServerResponse, code: number, msg: string | Uint8Array) {
+        res.writeHead(code, {
+            "content-type": msg instanceof Uint8Array ? "application/octet-stream" : "text/plain"
+        });
+        res.end(msg);
+    }
+
+    _getRequestBody(req: http.IncomingMessage): Promise<Uint8Array<ArrayBuffer>> {
+        return new Promise((resolve, reject) => {
+            let parts: ArrayLike<number>[] = [];
+            req.on("data", data => {
+                parts.push(data);
+            });
+            req.on("end", () => {
+                resolve(mergeUint8Arrays(parts));
+            });
+            req.on("error", error => {
+                reject(error);
+            });
+        });
+    }
+
+    async start(): Promise<boolean> {
+        this.server.listen(this.options.port);
+        return true;
+    }
+
+    async end(): Promise<boolean> {
+        this.server.close();
         return true;
     }
 }
@@ -907,6 +997,7 @@ export {
     DataBacking,
     MemoryDataBacking,
     FileSystemBacking,
+    HTTPClientBacking,
     DataSource,
     DataUser,
     DataProxy,
@@ -920,6 +1011,7 @@ export {
     CacheProxy,
     DebouncerProxy,
     ToSingleFileProxy,
+    HTTPServerSynchronizer,
     BackingSynchronizer,
     DefaultInitializer,
     DataRoot,
