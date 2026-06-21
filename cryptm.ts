@@ -9,7 +9,7 @@ if ("crypto" in globalThis) {
 import http from "http";
 import * as fs from "node:fs";
 import node_path from "node:path";
-import { stdin, stdout } from "node:process";
+import { send, stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
 import * as child_process from "node:child_process";
@@ -261,33 +261,8 @@ enum SourceStatus {
     INIT = "init"
 }
 
-enum BubbleMode {
-    NO_BUBBLE,
-    CHILD_FIRST,
-    CHILD_AFTER
-}
-
-class EventDispatcher {
-    users: {[key: string]: any, events?: EventDispatcher}[] = [];
-
-    async call(method: string, bubbling: BubbleMode, ...args: any[]): Promise<void> {
-        for (let user of this.users) {
-            if (bubbling === BubbleMode.CHILD_FIRST && user.events !== undefined) {
-                await user.events.call(method, bubbling, ...args);
-            }
-            if (method in user) {
-                let stopPropagation: boolean = await user[method](...args);
-                if (stopPropagation) continue;
-            }
-            if (bubbling === BubbleMode.CHILD_AFTER && user.events !== undefined) {
-                await user.events.call(method, bubbling, ...args);
-            }
-        }
-    }
-}
-
 interface DataBacking {
-    knownUpdateCallback: ((path: MPath) => Promise<void>) | null;
+    updateCallback: ((path: MPath) => Promise<void>) | null;
     getStatus(): Promise<SourceStatus>;
     loadData(path: MPath): Promise<MData>;
     saveData(path: MPath, value: MData): Promise<void>;
@@ -296,7 +271,7 @@ interface DataBacking {
 }
 
 class MemoryDataBacking implements DataBacking {
-    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
+    updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     data: MData | undefined;
 
@@ -318,7 +293,7 @@ class MemoryDataBacking implements DataBacking {
 }
 
 class FileSystemBacking implements DataBacking {
-    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
+    updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     basePath: string;
     options: {
@@ -365,7 +340,7 @@ class FileSystemBacking implements DataBacking {
         if (this._selfUpdated.some(ignored => isPathEncompassed(dataPath, ignored))) {
             return;
         }
-        void this.knownUpdateCallback?.(dataPath);
+        void this.updateCallback?.(dataPath);
     }
 
     _ensureWatching() {
@@ -431,7 +406,7 @@ class FileSystemBacking implements DataBacking {
 }
 
 class HTTPClientBacking implements DataBacking {
-    knownUpdateCallback: ((path: MPath) => Promise<void>) | null = null;
+    updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     baseURL: string;
 
@@ -460,8 +435,68 @@ class HTTPClientBacking implements DataBacking {
     }
 }
 
+enum EventAction {
+    CHILD_FIRST,
+    CHILD_AFTER,
+    HALT
+}
+
+interface EventPolicy {
+    [eventType: string]: EventAction
+}
+
+const DEFAULT_EVENT_POLICY = {
+    start: EventAction.CHILD_AFTER,
+    init: EventAction.CHILD_AFTER,
+    update: EventAction.CHILD_AFTER,
+    preEnd: EventAction.CHILD_AFTER,
+    end: EventAction.CHILD_FIRST,
+};
+
+interface StartMEvent {type: "start"};
+interface InitMEvent {type: "init"};
+interface UpdateMEvent {type: "update", path: MPath};
+interface PreEndMEvent {type: "preEnd"};
+interface EndMEvent {type: "end"};
+type MEvent = StartMEvent | InitMEvent | UpdateMEvent | PreEndMEvent | EndMEvent;
+
+async function sendEvent(from: DataSource, event: MEvent) {
+    for (let user of from.subscribers) {
+        await user.events.recieve(event);
+    }
+}
+
+class EventReciever {
+    user: DataUser;
+    proxy: DataProxy | null = null;
+    policy: EventPolicy;
+
+    constructor(user: DataUser | DataProxy, policy: EventPolicy) {
+        if ("subscribers" in user) {
+            this.proxy = user;
+        }
+        this.user = user;
+        user.upstream.subscribers.push(user);
+        this.policy = policy;
+    }
+
+    async recieve(event: MEvent): Promise<void> {
+        let action = this.policy[event.type];
+        if (this.proxy !== null && action === EventAction.CHILD_FIRST) {
+            await sendEvent(this.proxy, event);
+        }
+        // @ts-ignore
+        if (await this.user[event.type]?.(event)) {
+            return;
+        }
+        if (this.proxy !== null && action === EventAction.CHILD_AFTER) {
+            await sendEvent(this.proxy, event);
+        }
+    }
+}
+
 interface DataSource {
-    events: EventDispatcher;
+    subscribers: DataUser[];
     getStatus(): Promise<SourceStatus>;
     initialize(data: MData): Promise<void>;
     getData(path: MPath): Promise<MData>;
@@ -470,11 +505,12 @@ interface DataSource {
 
 interface DataUser {
     upstream: DataSource;
+    events: EventReciever;
     start?(): Promise<boolean>;
     init?(): Promise<boolean>;
     preEnd?(): Promise<boolean>;
     end?(): Promise<boolean>;
-    knownUpdate?(path: MPath): Promise<boolean>;
+    update?(event: UpdateMEvent): Promise<boolean>;
 }
 
 type DataProxy = DataSource & DataUser;
@@ -506,13 +542,13 @@ async function decryptData(data: MData, key: string): Promise<MData> {
 }
 
 abstract class WrapperProxy implements DataProxy {
-    events = new EventDispatcher();
-
     upstream: DataSource;
+    events: EventReciever;
+    subscribers: DataUser[] = [];
 
     constructor(upstream: DataSource) {
         this.upstream = upstream;
-        upstream.events.users.push(this);
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
     }
 
     getStatus(): Promise<SourceStatus> {
@@ -546,10 +582,10 @@ abstract class WrapperProxy implements DataProxy {
         }
     }
 
-    async knownUpdate(path: MPath): Promise<boolean> {
-        let newPath = this._fromUpstreamPath(path);
+    async update(event: UpdateMEvent): Promise<boolean> {
+        let newPath = this._fromUpstreamPath(event.path);
         if (newPath !== null) {
-            await this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, newPath);
+            await sendEvent(this, {type: "update", path: newPath});
         }
         return true;
     }
@@ -590,9 +626,10 @@ class DecryptionProxy extends WrapperProxy {
 }
 
 class CacheProxy implements DataProxy {
-    events = new EventDispatcher();
-
     upstream: DataSource;
+    events: EventReciever;
+    subscribers: DataUser[] = [];
+
     data: MData = null;
     dirty: boolean = true;
     options: {
@@ -602,7 +639,7 @@ class CacheProxy implements DataProxy {
 
     constructor(upstream: DataSource, options: object={}) {
         this.upstream = upstream;
-        upstream.events.users.push(this);
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
         this.options = Object.assign({}, {
             useCacheForWrites: true,
             clearAtEnd: true
@@ -648,16 +685,16 @@ class CacheProxy implements DataProxy {
         return false;
     }
     
-    async knownUpdate(path: MPath): Promise<boolean> {
+    async update(): Promise<boolean> {
         this.dirty = true;
         return false;
     }
 }
 
 class DebouncerProxy implements DataProxy {
-    events = new EventDispatcher();
-
     upstream: DataSource;
+    events: EventReciever;
+    subscribers: DataUser[] = [];
 
     debounceTime: number;
 
@@ -666,7 +703,7 @@ class DebouncerProxy implements DataProxy {
     
     constructor(upstream: DataSource, debounceTime: number=200) {
         this.upstream = upstream;
-        this.upstream.events.users.push(this);
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
         this.debounceTime = debounceTime;
     }
 
@@ -686,19 +723,19 @@ class DebouncerProxy implements DataProxy {
         return this.upstream.setData(path, value);
     }
 
-    async knownUpdate(path: MPath): Promise<boolean> {
+    async update(event: UpdateMEvent): Promise<boolean> {
         if (this._timeout !== null) {
             clearTimeout(this._timeout);
             this._timeout = null;
         }
         if (this._path === null) {
-            this._path = path;
+            this._path = event.path;
         } else {
-            this._path = commonPath(this._path, path);
+            this._path = commonPath(this._path, event.path);
         }
         this._timeout = setTimeout((() => {
             this._timeout = null;
-            void this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, this._path);
+            void sendEvent(this, {type: "update", path: this._path as MPath});
             this._path = null;
         }).bind(this), this.debounceTime);
         return true;
@@ -727,6 +764,7 @@ class ToSingleFileProxy extends WrapperProxy {
 
 class BackingSynchronizer implements DataUser {
     upstream: DataSource;
+    events: EventReciever;
 
     backing: DataBacking;
     options: {
@@ -738,6 +776,7 @@ class BackingSynchronizer implements DataUser {
 
     constructor(upstream: DataSource, backing: DataBacking, options: object={}) {
         this.upstream = upstream;
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
         this.backing = backing;
         this.options = Object.assign({}, {
             initializationSource: false,
@@ -745,7 +784,6 @@ class BackingSynchronizer implements DataUser {
             saveOnUpdate: true,
             saveAtEnd: true
         }, options);
-        this.upstream.events.users.push(this);
     }
 
     async start(): Promise<boolean> {
@@ -778,9 +816,9 @@ class BackingSynchronizer implements DataUser {
         return true;
     }
 
-    async knownUpdate(path: MPath): Promise<boolean> {
+    async update(event: UpdateMEvent): Promise<boolean> {
         if (this.options.saveOnUpdate) {
-            let updatePath = path;
+            let updatePath = event.path;
             if (await this.backing.getStatus() === SourceStatus.UNINIT) updatePath = [];
             let updateData = await this.upstream.getData(updatePath);
             await this.backing.saveData(updatePath, updateData);
@@ -791,6 +829,7 @@ class BackingSynchronizer implements DataUser {
 
 class HTTPServerSynchronizer implements DataUser {
     upstream: DataSource;
+    events: EventReciever;
 
     server: http.Server;
     options: {
@@ -799,7 +838,7 @@ class HTTPServerSynchronizer implements DataUser {
 
     constructor(upstream: DataSource, options: object={}) {
         this.upstream = upstream;
-        this.upstream.events.users.push(this);
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
             port: 1912
@@ -882,12 +921,13 @@ class HTTPServerSynchronizer implements DataUser {
 
 class DefaultInitializer implements DataUser {
     upstream: DataSource;
+    events: EventReciever;
 
     value: MData;
 
     constructor(upstream: DataSource, value: MData) {
         this.upstream = upstream;
-        upstream.events.users.push(this);
+        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
         this.value = value;
     }
 
@@ -900,7 +940,7 @@ class DefaultInitializer implements DataUser {
 }
 
 class DataRoot implements DataSource {
-    events = new EventDispatcher();
+    subscribers: DataUser[] = [];
 
     backing: DataBacking;
 
@@ -908,18 +948,18 @@ class DataRoot implements DataSource {
 
     constructor(backing: DataBacking) {
         this.backing = backing;
-        backing.knownUpdateCallback = this.triggerKnownUpdate.bind(this);
+        backing.updateCallback = this.triggerupdate.bind(this);
     }
     
-    triggerKnownUpdate(path: MPath): Promise<void> {
-        return this.events.call("knownUpdate", BubbleMode.CHILD_AFTER, path);
+    triggerupdate(path: MPath): Promise<void> {
+        return sendEvent(this, {type: "update", path});
     }
 
     async start(): Promise<boolean> {
         await this.backing.start?.();
-        await this.events.call("start", BubbleMode.CHILD_AFTER);
+        await sendEvent(this, {type: "start"});
         if (await this.getStatus() === SourceStatus.INIT) {
-            await this.events.call("init", BubbleMode.CHILD_AFTER);
+            await sendEvent(this, {type: "init"});
         }
         this._startFinished = true;
         return false;
@@ -927,9 +967,9 @@ class DataRoot implements DataSource {
 
     async end(): Promise<boolean> {
         if (await this.getStatus() === SourceStatus.INIT) {
-            await this.events.call("preEnd", BubbleMode.CHILD_AFTER);
+            await sendEvent(this, {type: "preEnd"});
         }
-        await this.events.call("end", BubbleMode.CHILD_FIRST);
+        await sendEvent(this, {type: "end"});
         await this.backing.end?.();
         return false;
     }
@@ -944,7 +984,7 @@ class DataRoot implements DataSource {
         }
         await this.backing.saveData([], data);
         if (this._startFinished) {
-            await this.events.call("init", BubbleMode.CHILD_AFTER);
+            await sendEvent(this, {type: "init"});
         }
     }
 
@@ -954,7 +994,7 @@ class DataRoot implements DataSource {
 
     async setData(path: MPath, value: MData): Promise<void> {
         await this.backing.saveData(path, value);
-        await this.triggerKnownUpdate(path);
+        await this.triggerupdate(path);
     }
 }
 
@@ -992,12 +1032,21 @@ export {
     serializeStoredData,
     deserializeToStoredData,
     SourceStatus,
-    BubbleMode,
-    EventDispatcher,
     DataBacking,
     MemoryDataBacking,
     FileSystemBacking,
     HTTPClientBacking,
+    EventAction,
+    EventPolicy,
+    DEFAULT_EVENT_POLICY,
+    StartMEvent,
+    InitMEvent,
+    UpdateMEvent,
+    PreEndMEvent,
+    EndMEvent,
+    MEvent,
+    sendEvent,
+    EventReciever,
     DataSource,
     DataUser,
     DataProxy,
