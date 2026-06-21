@@ -825,18 +825,71 @@ class BackingSynchronizer implements DataUser {
     }
 }
 
-class HTTPServerSynchronizer implements DataUser {
+interface GenericRequest {
+    action: string,
+    method: string,
+    params: {[paramName: string]: string},
+    body: Uint8Array | null
+}
+
+interface GenericResponse {
+    code: number,
+    body: Uint8Array | string
+}
+
+abstract class ServerSynchronizer implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
+    constructor(upstream: DataSource) {
+        this.upstream = upstream;
+        this.events = new EventReciever(this);
+    }
+
+    async handleRequest(request: GenericRequest): Promise<GenericResponse> {
+        if (request.action === "/status") {
+            return {code: 200, body: await this.upstream.getStatus()};
+        } else if (request.action === "/get") {
+            if (!("path" in request.params)) {
+                return {code: 400, body: "Expected path query parameter"};
+            }
+            let path: MPath;
+            try {
+                path = JSON.parse(request.params.path);
+            } catch {
+                return {code: 400, body: "Invalid path JSON"};
+            }
+            let data = await this.upstream.getData(path);
+            return {code: 200, body: serializeStoredData(data)};
+        } else if (request.action === "/set") {
+            if (!("path" in request.params)) {
+                return {code: 400, body: "Expected path query parameter"};
+            }
+            let path: MPath;
+            try {
+                path = JSON.parse(request.params.path);
+            } catch {
+                return {code: 400, body: "Invalid path JSON"};
+            }
+            if (request.body === null) {
+                return {code: 400, body: "Required body not found"};
+            }
+            let value = deserializeToStoredData(request.body);
+            await this.upstream.setData(path, value);
+            return {code: 200, body: "Success"};
+        }
+        return {code: 404, body: "Invalid path"};
+    }
+}
+
+class HTTPServerSynchronizer extends ServerSynchronizer {
     server: http.Server;
     options: {
         port: number
     };
 
     constructor(upstream: DataSource, options: object={}) {
-        this.upstream = upstream;
-        this.events = new EventReciever(this);
+        super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
             port: 1912
@@ -844,44 +897,15 @@ class HTTPServerSynchronizer implements DataUser {
     }
 
     async _serveFn(req: http.IncomingMessage, res: http.ServerResponse) {
-        let url = new URL(`http://localhost/${req.url as string}`);
-        let action = url.pathname.slice(1);
-        if (action === "/status") {
-            this._produceResponse(res, 200, await this.upstream.getStatus());
-        } else if (action == "/get") {
-            let params = url.searchParams;
-            if (!params.has("path")) {
-                this._produceResponse(res, 400, "Expected path query parameter");
-                return;
-            }
-            let path: MPath;
-            try {
-                path = JSON.parse(params.get("path") as string);
-            } catch {
-                this._produceResponse(res, 400, "Invalid path JSON");
-                return;
-            }
-            let data = await this.upstream.getData(path);
-            this._produceResponse(res, 200, serializeStoredData(data));
-        } else if (action == "/set") {
-            let params = url.searchParams;
-            if (!params.has("path")) {
-                this._produceResponse(res, 400, "Expected path query parameter");
-                return;
-            }
-            let path: MPath;
-            try {
-                path = JSON.parse(params.get("path") as string);
-            } catch {
-                this._produceResponse(res, 400, "Invalid path JSON");
-                return;
-            }
-            let value = deserializeToStoredData(await this._getRequestBody(req));
-            await this.upstream.setData(path, value);
-            this._produceResponse(res, 200, "Success");
-        } else {
-            this._produceResponse(res, 404, "Invalid path");
-        }
+        let url = new URL(`http://localhost${req.url as string}`);
+        let request = {
+            action: url.pathname,
+            method: req.method as string,
+            params: Object.fromEntries(url.searchParams),
+            body: await this._getRequestBody(req)
+        };
+        let response = await this.handleRequest(request);
+        this._produceResponse(res, response.code, response.body);
     }
 
     _produceResponse(res: http.ServerResponse, code: number, msg: string | Uint8Array) {
@@ -1059,6 +1083,7 @@ export {
     CacheProxy,
     DebouncerProxy,
     ToSingleFileProxy,
+    ServerSynchronizer,
     HTTPServerSynchronizer,
     BackingSynchronizer,
     DefaultInitializer,
