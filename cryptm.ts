@@ -445,14 +445,6 @@ interface EventPolicy {
     [eventType: string]: EventAction
 }
 
-const DEFAULT_EVENT_POLICY = {
-    start: EventAction.CHILD_AFTER,
-    init: EventAction.CHILD_AFTER,
-    update: EventAction.CHILD_AFTER,
-    preEnd: EventAction.CHILD_AFTER,
-    end: EventAction.CHILD_FIRST,
-};
-
 interface StartMEvent {type: "start"};
 interface InitMEvent {type: "init"};
 interface UpdateMEvent {type: "update", path: MPath};
@@ -471,13 +463,19 @@ class EventReciever {
     proxy: DataProxy | null = null;
     policy: EventPolicy;
 
-    constructor(user: DataUser | DataProxy, policy: EventPolicy) {
+    constructor(user: DataUser | DataProxy, policy: object={}) {
         if ("subscribers" in user) {
             this.proxy = user;
         }
         this.user = user;
         user.upstream.subscribers.push(user);
-        this.policy = policy;
+        this.policy = Object.assign({}, {
+            start: EventAction.CHILD_AFTER,
+            init: EventAction.CHILD_AFTER,
+            update: EventAction.CHILD_AFTER,
+            preEnd: EventAction.CHILD_AFTER,
+            end: EventAction.CHILD_FIRST,
+        }, policy);
     }
 
     async recieve(event: MEvent): Promise<void> {
@@ -548,7 +546,7 @@ abstract class WrapperProxy implements DataProxy {
 
     constructor(upstream: DataSource) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
     }
 
     getStatus(): Promise<SourceStatus> {
@@ -639,9 +637,9 @@ class CacheProxy implements DataProxy {
 
     constructor(upstream: DataSource, options: object={}) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
         this.options = Object.assign({}, {
-            useCacheForWrites: true,
+            useCacheForWrites: false,
             clearAtEnd: true
         }, options);
     }
@@ -703,7 +701,7 @@ class DebouncerProxy implements DataProxy {
     
     constructor(upstream: DataSource, debounceTime: number=200) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
         this.debounceTime = debounceTime;
     }
 
@@ -776,7 +774,7 @@ class BackingSynchronizer implements DataUser {
 
     constructor(upstream: DataSource, backing: DataBacking, options: object={}) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
         this.backing = backing;
         this.options = Object.assign({}, {
             initializationSource: false,
@@ -838,7 +836,7 @@ class HTTPServerSynchronizer implements DataUser {
 
     constructor(upstream: DataSource, options: object={}) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
             port: 1912
@@ -927,7 +925,7 @@ class DefaultInitializer implements DataUser {
 
     constructor(upstream: DataSource, value: MData) {
         this.upstream = upstream;
-        this.events = new EventReciever(this, DEFAULT_EVENT_POLICY);
+        this.events = new EventReciever(this);
         this.value = value;
     }
 
@@ -1008,6 +1006,8 @@ async function runCLI(root: DataRoot): Promise<void> {
     await root.end();
 
     rl.close();
+
+    console.log("exiting");
 }
 
 export {
@@ -1038,7 +1038,6 @@ export {
     HTTPClientBacking,
     EventAction,
     EventPolicy,
-    DEFAULT_EVENT_POLICY,
     StartMEvent,
     InitMEvent,
     UpdateMEvent,

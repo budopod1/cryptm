@@ -15,8 +15,6 @@ async function main() {
     let server = new BackingSynchronizer(root, clientBacking, {initializationSource: true});
 
     await runCLI(root);
-
-    console.log("finished...");
 }
 
 await main();

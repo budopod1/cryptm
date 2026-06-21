@@ -30,8 +30,6 @@ async function main() {
     });
 
     await runCLI(root);
-
-    console.log("finished...");
 }
 
 await main();

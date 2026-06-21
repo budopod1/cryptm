@@ -13,8 +13,6 @@ async function main() {
     let server = new HTTPServerSynchronizer(root);
 
     await runCLI(root);
-
-    console.log("finished...");
 }
 
 await main();
