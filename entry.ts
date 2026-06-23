@@ -1,6 +1,7 @@
 import { argv } from "node:process";
 
 import {
+    Keyring,
     FileSystemBacking,
     DataRoot,
     EncryptionProxy,
@@ -13,11 +14,11 @@ import {
 } from "./cryptm";
 
 async function main() {
-    let password = argv[2] || "defaulttestkey";
+    let keyring = new Keyring({main: argv[2] || "defaulttestkey"});
 
     let rootBacking = new FileSystemBacking("testdata", {ephemeral: true, ignoreInitial: true});
     let root = new DataRoot(rootBacking);
-    let encrypted = new EncryptionProxy(root, password);
+    let encrypted = new EncryptionProxy(root, keyring.get("main")!);
     let encryptedCache = new CacheProxy(encrypted);
     let debouncedEncryptedCache = new DebouncerProxy(encryptedCache);
     let encryptedFile = new ToSingleFileProxy(debouncedEncryptedCache);

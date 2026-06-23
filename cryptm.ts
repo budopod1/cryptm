@@ -13,7 +13,6 @@ import { send, stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
 import * as child_process from "node:child_process";
-import { ServerResponse } from "node:http";
 
 interface SaltKey {
     key: CryptoKey,
@@ -128,45 +127,123 @@ async function shredRecursive(path: string): Promise<void> {
     }
 }
 
-async function getKey(password: string, salt: Uint8Array<ArrayBuffer> | null=null): Promise<SaltKey> {
-    // https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey#pbkdf2_derive_aes_key_from_password
-    let encoded = new TextEncoder().encode(password);
-    let baseKey = await crypto.subtle.importKey(
-        "raw", encoded, {name: "PBKDF2"},
-        false, ["deriveBits", "deriveKey"]
-    );
-    if (salt === null) {
-        salt = crypto.getRandomValues(new Uint8Array(16));
+class KeyInfo {
+    rawdata: Uint8Array<ArrayBuffer>;
+    baseKey: CryptoKey | null = null;
+
+    constructor(keytext: string) {
+        this.rawdata = new TextEncoder().encode(keytext);
     }
-    let derivedKey = await crypto.subtle.deriveKey(
-        {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
-        baseKey, {name: "AES-GCM", length: 256},
-        false, ["encrypt", "decrypt"]
-    );
-    return {key: derivedKey, salt};
+
+    async getBaseKey(): Promise<CryptoKey> {
+        if (this.baseKey === null) {
+            this.baseKey = await crypto.subtle.importKey(
+                "raw", this.rawdata, {name: "PBKDF2"},
+                false, ["deriveBits", "deriveKey"]
+            );
+        }
+        return this.baseKey;
+    }
+
+    async forEncryption(salt: Uint8Array<ArrayBuffer> | null=null): Promise<SaltKey> {
+        // https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey#pbkdf2_derive_aes_key_from_password
+        if (salt === null) {
+            salt = crypto.getRandomValues(new Uint8Array(16));
+        }
+        let derivedKey = await crypto.subtle.deriveKey(
+            {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
+            await this.getBaseKey(), {name: "AES-GCM", length: 256},
+            false, ["encrypt", "decrypt"]
+        );
+        return {key: derivedKey, salt};
+    }
+
+    async forHMAC(): Promise<CryptoKey> {
+        let salt = new TextEncoder().encode("constantsalt");
+        return crypto.subtle.deriveKey(
+            {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
+            await this.getBaseKey(), {name: "HMAC", hash: "SHA-256"},
+            false, ["sign", "verify"]
+        );
+    }
 }
 
-async function encryptBytes(cleartext: Uint8Array, password: string): Promise<Uint8Array<ArrayBuffer>> {
-    let key = await getKey(password);
+class Keyring {
+    keytexts: Map<string, KeyInfo> = new Map();
+
+    constructor(keys: {[keyName: string]: string}) {
+        for (let [name, keytext] of Object.entries(keys)) {
+            this.keytexts.set(name, new KeyInfo(keytext));
+        }
+    }
+
+    get(name: string): KeyInfo | undefined {
+        return this.keytexts.get(name);
+    }
+}
+
+async function encryptBytes(cleartext: Uint8Array, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
+    let saltkey = await keyinfo.forEncryption();
     let iv = crypto.getRandomValues(new Uint8Array(16));
     let cyphertext = await crypto.subtle.encrypt(
-        {name: "AES-GCM", iv}, key.key, Buffer.from(cleartext)
+        {name: "AES-GCM", iv}, saltkey.key, Buffer.from(cleartext)
     );
-    let fulldata = Buffer.concat([key.salt, iv, Buffer.from(cyphertext)]);
+    let fulldata = Buffer.concat([saltkey.salt, iv, Buffer.from(cyphertext)]);
     return new Uint8Array(fulldata);
 }
 
-async function decryptBytes(fulldata: Uint8Array<ArrayBuffer>, password: string): Promise<Uint8Array<ArrayBuffer>> {
+async function decryptBytes(fulldata: Uint8Array<ArrayBuffer>, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
     if (fulldata.length < 32) {
         throw new Error("Data not long enough")
     }
     let salt = fulldata.subarray(0, 16);
     let iv = fulldata.subarray(16, 32);
     let cyphertext = fulldata.subarray(32);
-    let key = await getKey(password, salt);
+    let saltkey = await keyinfo.forEncryption(salt);
     return new Uint8Array(await crypto.subtle.decrypt(
-        {name: "AES-GCM", iv}, key.key, cyphertext
+        {name: "AES-GCM", iv}, saltkey.key, cyphertext
     ));
+}
+
+// function toHex(arr: Uint8Array): string {
+//     return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
+// }
+
+// function fromHex(str: string): number[] | null {
+//     if (str.length % 2 === 1) {
+//         return null;
+//     }
+//     let arr = [];
+//     for (let i = 0; i < str.length; i += 2) {
+//         let hexByte = str.slice(i, i + 2);
+//         try {
+//             arr.push(parseInt(hexByte, 16));
+//         } catch {
+//             return null;
+//         }
+//     }
+//     return arr;
+// }
+
+function toBase64(arr: Uint8Array): string {
+    return btoa(Array.from(arr, b => String.fromCodePoint(b)).join(""))
+        .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+function fromBase64(str: string): Uint8Array | null {
+    try {
+        while (str.length % 4 !== 0) str += "=";
+        str = str.replaceAll("-", "+").replaceAll("_", "/")
+        return Uint8Array.from(atob(str), b => b.codePointAt(0)!);
+    } catch {
+        return null;
+    }
+}
+
+function randomString(bytes: number): string {
+    let arr = new Uint8Array(bytes);
+    crypto.getRandomValues(arr);
+    return toBase64(arr);
 }
 
 type MData = {[key: string]: MData} | MData[] | string | number | boolean | null | Uint8Array; 
@@ -218,7 +295,7 @@ function numberFrom4Bytes(bytes: Uint8Array): number {
     return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
 }
 
-function serializeStoredData(data: MData): Uint8Array<ArrayBuffer> {
+function serializeMData(data: MData): Uint8Array<ArrayBuffer> {
     let buffers: Uint8Array[] = [];
     let str = JSON.stringify(data, (key, value) => {
         if (value instanceof Uint8Array) {
@@ -236,7 +313,7 @@ function serializeStoredData(data: MData): Uint8Array<ArrayBuffer> {
     return mergeUint8Arrays(arrays);
 }
 
-function deserializeToStoredData(serialized: Uint8Array): MData {
+function deserializeToMData(serialized: Uint8Array): MData {
     let rest = serialized;
     let buffers: Uint8Array[] = [];
     while (rest.length > 0) {
@@ -378,7 +455,7 @@ class FileSystemBacking implements DataBacking {
         dataPath = [...dataPath];
         while (dataPath[0] === "contents" && dataPath.length >= 2) {
             dataPath.shift(); // remove the "contents"
-            let name = dataPath.shift() as string;
+            let name = dataPath.shift()!.toString();
             filePath = node_path.join(filePath, name);
             dirDataPath.push("contents", name);
         }
@@ -405,33 +482,102 @@ class FileSystemBacking implements DataBacking {
     }
 }
 
-class HTTPClientBacking implements DataBacking {
+abstract class ClientBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
-    baseURL: string;
+    abstract options: {
+        auth: boolean,
+        keyinfo: KeyInfo | undefined
+    };
 
-    constructor(baseURL: string) {
-        this.baseURL = baseURL;
+    uid: string | null = null;
+
+    abstract sendRequestDirect(request: GenericRequest): Promise<GenericResponse>;
+
+    async start(): Promise<void> {
+        let response = await this.sendRequestDirect({
+            action: "/register",
+            method: "POST",
+            params: {},
+            body: new Uint8Array()
+        });
+        let registrationData = JSON.parse(response.body as string);
+        this.uid = registrationData.uid;
+    }
+
+    async sendRequestWrapped(request: GenericRequest): Promise<GenericResponse> {
+        if (this.options.auth) {
+            if (this.uid === null) {
+                throw new Error("Cannot make authorized request before authentication");
+            }
+            request.params.uid = this.uid;
+            request.params.mid = randomString(16);
+            let sigBuffer = await crypto.subtle.sign(
+                "HMAC", await this.options.keyinfo!.forHMAC(),
+                byteSignatureOfRequest(request)
+            );
+            request.params.signature = toBase64(new Uint8Array(sigBuffer));
+        }
+        return this.sendRequestDirect(request);
     }
 
     async getStatus(): Promise<SourceStatus> {
-        let response = await fetch(this.baseURL + "/status");
-        return (await response.text()) as SourceStatus;
+        let response = await this.sendRequestWrapped({
+            action: "/status", method: "GET", params: {},
+            body: new Uint8Array(),
+        });
+        return response.body as SourceStatus;
     }
 
     async loadData(path: MPath): Promise<MData> {
-        let params = new URLSearchParams({path: JSON.stringify(path)});
-        let response = await fetch(this.baseURL + "/get?" + params.toString());
-        let bytes = new Uint8Array(await response.arrayBuffer());
-        return deserializeToStoredData(bytes);
+        let response = await this.sendRequestWrapped({
+            action: "/get", method: "GET",
+            params: {path: JSON.stringify(path)},
+            body: new Uint8Array(),
+        });
+        return deserializeToMData(response.body as Uint8Array);
     }
 
     async saveData(path: MPath, value: MData): Promise<void> {
-        let params = new URLSearchParams({path: JSON.stringify(path)});
-        let body = serializeStoredData(value);
-        await fetch(this.baseURL + "/set?" + params.toString(), {
-            body, method: "POST"
+        await this.sendRequestWrapped({
+            action: "/set", method: "POST",
+            params: {path: JSON.stringify(path)},
+            body: serializeMData(value),
         });
+    }
+}
+
+class HTTPClientBacking extends ClientBacking {
+    baseURL: string;
+
+    options: {
+        auth: boolean,
+        keyinfo: KeyInfo | undefined
+    };
+
+    constructor(baseURL: string, options: object={}) {
+        super();
+        this.baseURL = baseURL;
+        this.options = Object.assign({}, {
+            auth: false, keyinfo: undefined
+        }, options);
+    }
+
+    async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
+        let fullURL = (this.baseURL + request.action + "?"
+            + new URLSearchParams(request.params).toString());
+        let response = await fetch(fullURL, {
+            method: request.method, body: request.body.length > 0 ? request.body : null
+        });
+        let isText = response.headers.get("Content-Type")?.startsWith("text/");
+        let genericResponse = {
+            status: response.status,
+            body: isText ? await response.text() : await response.bytes()
+        };
+        if (!response.ok) {
+            throw genericResponse;
+        }
+        return genericResponse;
     }
 }
 
@@ -529,14 +675,14 @@ function alterDataWithPath(data: MData, path: MPath, value: MData): MData {
     return data;
 }
 
-function encryptData(data: MData, key: string): Promise<MData> {
-    let serialized = serializeStoredData(data);
-    return encryptBytes(serialized, key);
+function encryptData(data: MData, keyinfo: KeyInfo): Promise<MData> {
+    let serialized = serializeMData(data);
+    return encryptBytes(serialized, keyinfo);
 }
 
-async function decryptData(data: MData, key: string): Promise<MData> {
-    let decrypted = await decryptBytes(new Uint8Array(data as Uint8Array), key);
-    return deserializeToStoredData(decrypted);
+async function decryptData(data: MData, keyinfo: KeyInfo): Promise<MData> {
+    let decrypted = await decryptBytes(new Uint8Array(data as Uint8Array), keyinfo);
+    return deserializeToMData(decrypted);
 }
 
 abstract class WrapperProxy implements DataProxy {
@@ -590,36 +736,36 @@ abstract class WrapperProxy implements DataProxy {
 }
 
 class EncryptionProxy extends WrapperProxy {
-    key: string;
+    keyinfo: KeyInfo;
 
-    constructor(upstream: DataSource, key: string) {
+    constructor(upstream: DataSource, keyinfo: KeyInfo) {
         super(upstream);
-        this.key = key;
+        this.keyinfo = keyinfo;
     }
 
     _toUpstream(data: MData): Promise<MData> {
-        return decryptData(data, this.key);
+        return decryptData(data, this.keyinfo);
     }
 
     _fromUpstream(data: MData): Promise<MData> {
-        return encryptData(data, this.key);
+        return encryptData(data, this.keyinfo);
     }
 }
 
 class DecryptionProxy extends WrapperProxy {
-    key: string;
+    keyinfo: KeyInfo;
 
-    constructor(upstream: DataSource, key: string) {
+    constructor(upstream: DataSource, keyinfo: KeyInfo) {
         super(upstream);
-        this.key = key;
+        this.keyinfo = keyinfo;
     }
 
     _toUpstream(data: MData): Promise<MData> {
-        return encryptData(data, this.key);
+        return encryptData(data, this.keyinfo);
     }
 
     _fromUpstream(data: MData): Promise<MData> {
-        return decryptData(data, this.key);
+        return decryptData(data, this.keyinfo);
     }
 }
 
@@ -733,7 +879,7 @@ class DebouncerProxy implements DataProxy {
         }
         this._timeout = setTimeout((() => {
             this._timeout = null;
-            void sendEvent(this, {type: "update", path: this._path as MPath});
+            void sendEvent(this, {type: "update", path: this._path!});
             this._path = null;
         }).bind(this), this.debounceTime);
         return true;
@@ -747,11 +893,11 @@ class ToSingleFileProxy extends WrapperProxy {
 
     async _toUpstream(data: MData): Promise<MData> {
         let bytes = (data as unknown as FileItem).bytes;
-        return deserializeToStoredData(bytes);
+        return deserializeToMData(bytes);
     }
 
     async _fromUpstream(data: MData): Promise<MData> {
-        let bytes = serializeStoredData(data);
+        let bytes = serializeMData(data);
         return {type: "file", executable: false, bytes};
     }
 
@@ -829,62 +975,190 @@ interface GenericRequest {
     action: string,
     method: string,
     params: {[paramName: string]: string},
-    body: Uint8Array | null
+    body: Uint8Array<ArrayBuffer>
 }
 
 interface GenericResponse {
-    code: number,
-    body: Uint8Array | string
+    status: number,
+    body: Uint8Array<ArrayBuffer> | string
+}
+
+// converts a GenericRequest to a unique Uint8Array
+// not for serialization, but instead as the data for HMAC
+function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer> {
+    let params = Object.keys(request.params)
+        .filter(key => key !== "signature")
+        .toSorted()
+        .map(key => [key, request.params[key]]);
+    return serializeMData({
+        action: request.action, method: request.method, params, body: request.body
+    });
+}
+
+class UserRecord {
+    mids: Set<string> = new Set();
+
+    registrationData(): object {
+        return {};
+    }
+
+    close() {}
+}
+
+class HTTPUserRecord extends UserRecord {
+    refreshTime: number;
+    deregisterFn: () => void;
+    deregisterTimeout: ReturnType<typeof setTimeout> | undefined;
+
+    constructor(refreshTime: number, deregisterFn: () => void) {
+        super();
+        this.refreshTime = refreshTime;
+        this.deregisterFn = deregisterFn;
+        this.refreshTimeout();
+    }
+
+    refreshTimeout() {
+        clearTimeout(this.deregisterTimeout);
+        this.deregisterTimeout = setTimeout(this.deregisterFn, this.refreshTime);
+    }
+
+    registrationData(): object {
+        return {refreshTime: this.refreshTime};
+    }
+
+    close() {
+        clearTimeout(this.deregisterTimeout);
+    }
 }
 
 abstract class ServerSynchronizer implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
+    abstract options: {
+        auth: boolean,
+        keyinfo: KeyInfo | undefined,
+        logRequests: boolean
+    };
+
+    users: Map<string, UserRecord> = new Map();
+
     constructor(upstream: DataSource) {
         this.upstream = upstream;
         this.events = new EventReciever(this);
     }
 
-    async handleRequest(request: GenericRequest): Promise<GenericResponse> {
+    makeUser(uid: string): UserRecord {
+        return new UserRecord();
+    }
+
+    async handleUnauthorizedRequest(request: GenericRequest): Promise<GenericResponse | null> {
+        if (request.action === "/register") {
+            let uid = randomString(16);
+            let user = this.makeUser(uid);
+            this.users.set(uid, user);
+            return {status: 200, body: JSON.stringify({
+                uid, ...user.registrationData()
+            })};
+        } else {
+            return null;
+        }
+    }
+
+    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | null): Promise<GenericResponse> {
         if (request.action === "/status") {
-            return {code: 200, body: await this.upstream.getStatus()};
+            return {status: 200, body: await this.upstream.getStatus()};
         } else if (request.action === "/get") {
             if (!("path" in request.params)) {
-                return {code: 400, body: "Expected path query parameter"};
+                return {status: 400, body: "Expected path query parameter"};
             }
             let path: MPath;
             try {
                 path = JSON.parse(request.params.path);
             } catch {
-                return {code: 400, body: "Invalid path JSON"};
+                return {status: 400, body: "Invalid path JSON"};
             }
             let data = await this.upstream.getData(path);
-            return {code: 200, body: serializeStoredData(data)};
+            return {status: 200, body: serializeMData(data)};
         } else if (request.action === "/set") {
             if (!("path" in request.params)) {
-                return {code: 400, body: "Expected path query parameter"};
+                return {status: 400, body: "Expected path query parameter"};
             }
             let path: MPath;
             try {
                 path = JSON.parse(request.params.path);
             } catch {
-                return {code: 400, body: "Invalid path JSON"};
+                return {status: 400, body: "Invalid path JSON"};
             }
             if (request.body === null) {
-                return {code: 400, body: "Required body not found"};
+                return {status: 400, body: "Required body not found"};
             }
-            let value = deserializeToStoredData(request.body);
+            let value = deserializeToMData(request.body);
             await this.upstream.setData(path, value);
-            return {code: 200, body: "Success"};
+            return {status: 200, body: "Success"};
+        } else if (request.action === "/noop") {
+            return {status: 200, body: "Success"};
+        } else if (user !== null && request.action === "/deregister") {
+            user.close();
+            this.users.delete(request.params.uid);
         }
-        return {code: 404, body: "Invalid path"};
+        return {status: 404, body: "Invalid path"};
+    }
+    
+    async handleRequest(request: GenericRequest): Promise<GenericResponse> {
+        if (this.options.logRequests) {
+            console.log(request.method + " " + request.action
+                + "?" + new URLSearchParams(request.params).toString());
+        }
+        let user: UserRecord | null = null;
+        if (this.options.auth) {
+            let response = await this.handleUnauthorizedRequest(request);
+            if (response !== null) return response;
+
+            if (!("uid" in request.params)) {
+                return {status: 401, body: "User id required"};
+            }
+            let uid = request.params.uid;
+            if (!this.users.has(uid)) {
+                return {status: 401, body: "Requested user id not found"};
+            }
+            user = this.users.get(uid)!;
+            if (!("mid" in request.params)) {
+                return {status: 400, body: "Message id required"};
+            }
+            let mid = request.params.mid;
+            if (user.mids.has(mid)) {
+                return {status: 403, body: "Repeat message id is not allowed"};
+            }
+            user.mids.add(mid);
+            if (!("signature" in request.params)) {
+                return {status: 403, body: "Message signature is required"};
+            }
+            let signatureStr = request.params.signature;
+            let signature = fromBase64(signatureStr);
+            if (signature === null) {
+                return {status: 400, body: "Malformed signature"};
+            }
+            let success = await crypto.subtle.verify(
+                "HMAC", await this.options.keyinfo!.forHMAC(),
+                new Uint8Array(signature).buffer,
+                byteSignatureOfRequest(request)
+            );
+            if (!success) {
+                return {status: 401, body: "Invalid signature"};
+            }
+        }
+        return this.handleRequestPastAuth(request, user);
     }
 }
 
 class HTTPServerSynchronizer extends ServerSynchronizer {
     server: http.Server;
     options: {
+        auth: boolean,
+        keyinfo: KeyInfo | undefined,
+        logRequests: boolean,
+        refreshTime: number;
         port: number
     };
 
@@ -892,20 +1166,27 @@ class HTTPServerSynchronizer extends ServerSynchronizer {
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
-            port: 1912
+            auth: false, keyinfo: undefined, logRequests: true,
+            refreshTime: 1000 * 60, port: 1912
         }, options);
     }
 
+    makeUser(uid: string): UserRecord {
+        return new HTTPUserRecord(this.options.refreshTime, () => {
+            this.users.delete(uid);
+        });
+    }
+
     async _serveFn(req: http.IncomingMessage, res: http.ServerResponse) {
-        let url = new URL(`http://localhost${req.url as string}`);
+        let url = new URL(`http://localhost${req.url!}`);
         let request = {
             action: url.pathname,
-            method: req.method as string,
+            method: req.method!,
             params: Object.fromEntries(url.searchParams),
             body: await this._getRequestBody(req)
         };
         let response = await this.handleRequest(request);
-        this._produceResponse(res, response.code, response.body);
+        this._produceResponse(res, response.status, response.body);
     }
 
     _produceResponse(res: http.ServerResponse, code: number, msg: string | Uint8Array) {
@@ -932,6 +1213,9 @@ class HTTPServerSynchronizer extends ServerSynchronizer {
 
     async start(): Promise<boolean> {
         this.server.listen(this.options.port);
+        if (this.options.logRequests) {
+            console.log(`Server listening on port ${this.options.port}...`);
+        }
         return true;
     }
 
@@ -1031,7 +1315,7 @@ async function runCLI(root: DataRoot): Promise<void> {
 
     rl.close();
 
-    console.log("exiting");
+    process.exit();
 }
 
 export {
@@ -1042,9 +1326,11 @@ export {
     saveFSItem,
     shredFile,
     shredRecursive,
-    getKey,
+    KeyInfo,
+    Keyring,
     encryptBytes,
     decryptBytes,
+    randomString,
     MData,
     MPath,
     isPathEncompassed,
@@ -1053,8 +1339,8 @@ export {
     mergeUint8Arrays,
     numberTo4Bytes,
     numberFrom4Bytes,
-    serializeStoredData,
-    deserializeToStoredData,
+    serializeMData as serializeStoredData,
+    deserializeToMData as deserializeToStoredData,
     SourceStatus,
     DataBacking,
     MemoryDataBacking,
