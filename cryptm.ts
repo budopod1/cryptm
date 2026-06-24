@@ -384,7 +384,12 @@ class FileSystemBacking implements DataBacking {
     _watcher: fs.FSWatcher | null = null;
     _selfUpdated: MPath[] = [];
 
-    constructor(basePath: string, options: object={}) {
+    constructor(basePath: string, options: {
+        ephemeral?: boolean,
+        ignoreInitial?: boolean,
+        watch?: boolean,
+        selfUpdatesTime?: number,
+    }={}) {
         this.basePath = basePath;
         this.options = Object.assign({}, {
             ephemeral: false,
@@ -610,7 +615,12 @@ class HTTPClientBacking extends ClientBacking {
     refreshTime: number | undefined;
     refreshTimeout: ReturnType<typeof setTimeout> | undefined;
 
-    constructor(baseURL: string, options: object={}) {
+    constructor(baseURL: string, options: {
+        auth?: boolean,
+        keyinfo?: KeyInfo | undefined,
+        maxRetires?: number,
+        refreshFraction?: number,
+    }={}) {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
@@ -691,7 +701,7 @@ class EventReciever {
     proxy: DataProxy | null = null;
     policy: EventPolicy;
 
-    constructor(user: DataUser | DataProxy, policy: object={}) {
+    constructor(user: DataUser | DataProxy, policy: EventPolicy={}) {
         if ("subscribers" in user) {
             this.proxy = user;
         }
@@ -863,7 +873,10 @@ class CacheProxy implements DataProxy {
         clearAtEnd: boolean
     };
 
-    constructor(upstream: DataSource, options: object={}) {
+    constructor(upstream: DataSource, options: {
+        useCacheForWrites?: boolean,
+        clearAtEnd?: boolean
+    }={}) {
         this.upstream = upstream;
         this.events = new EventReciever(this);
         this.options = Object.assign({}, {
@@ -1000,7 +1013,12 @@ class BackingSynchronizer implements DataUser {
         saveAtEnd: boolean
     };
 
-    constructor(upstream: DataSource, backing: DataBacking, options: object={}) {
+    constructor(upstream: DataSource, backing: DataBacking, options: {
+        initializationSource?: boolean,
+        saveOnInit?: boolean,
+        saveOnUpdate?: boolean,
+        saveAtEnd?: boolean
+    }={}) {
         this.upstream = upstream;
         this.events = new EventReciever(this);
         this.backing = backing;
@@ -1254,7 +1272,13 @@ class HTTPServerSynchronizer extends ServerSynchronizer {
         port: number
     };
 
-    constructor(upstream: DataSource, options: object={}) {
+    constructor(upstream: DataSource, options: {
+        auth?: boolean,
+        keyinfo?: KeyInfo | undefined,
+        logRequests?: boolean,
+        refreshTime?: number;
+        port?: number
+    }={}) {
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
