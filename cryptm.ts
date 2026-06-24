@@ -602,7 +602,7 @@ abstract class ClientBacking implements DataBacking {
     }
 }
 
-class HTTPClientBacking extends ClientBacking {
+class HTTPClientBacking extends ClientBacking implements DataBacking {
     baseURL: string;
 
     options: {
@@ -610,6 +610,7 @@ class HTTPClientBacking extends ClientBacking {
         keyinfo: KeyInfo | undefined,
         maxRetires: number,
         refreshFraction: number,
+        updateIntervalTime: number | undefined,
     };
 
     refreshTime: number | undefined;
@@ -620,12 +621,13 @@ class HTTPClientBacking extends ClientBacking {
         keyinfo?: KeyInfo | undefined,
         maxRetires?: number,
         refreshFraction?: number,
+        updateIntervalTime?: number | undefined,
     }={}) {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
             auth: false, keyinfo: undefined, maxRetires: 1,
-            refreshFraction: 0.75
+            refreshFraction: 0.75, updateIntervalTime: undefined
         }, options);
     }
 
@@ -659,6 +661,29 @@ class HTTPClientBacking extends ClientBacking {
             throw new ResponseStatusError(genericResponse);
         }
         return genericResponse;
+    }
+
+    async _updateFetcher(): Promise<void> {
+        let response = await this.sendRequestWrapped({
+            action: "/updates",
+            method: "POST",
+            params: {},
+            body: new Uint8Array(),
+        });
+        let events: MEvent[] = JSON.parse(response.body as string);
+        for (let event of events) {
+            if (event.type === "update" && this.updateCallback !== null) {
+                await this.updateCallback(event.path);
+            }
+        }
+    }
+
+    async start(): Promise<void> {
+        await super.start();
+        if (this.options.updateIntervalTime !== undefined) {
+            setInterval(this._updateFetcher.bind(this),
+                this.options.updateIntervalTime);
+        }
     }
 
     async end(): Promise<void> {
@@ -827,7 +852,7 @@ abstract class WrapperProxy implements DataProxy {
     }
 }
 
-class EncryptionProxy extends WrapperProxy {
+class EncryptionProxy extends WrapperProxy implements DataProxy {
     keyinfo: KeyInfo;
 
     constructor(upstream: DataSource, keyinfo: KeyInfo) {
@@ -844,7 +869,7 @@ class EncryptionProxy extends WrapperProxy {
     }
 }
 
-class DecryptionProxy extends WrapperProxy {
+class DecryptionProxy extends WrapperProxy implements DataProxy {
     keyinfo: KeyInfo;
 
     constructor(upstream: DataSource, keyinfo: KeyInfo) {
@@ -981,7 +1006,7 @@ class DebouncerProxy implements DataProxy {
     }
 }
 
-class ToSingleFileProxy extends WrapperProxy {
+class ToSingleFileProxy extends WrapperProxy implements DataProxy {
     constructor(upstream: DataSource) {
         super(upstream);
     }
@@ -1010,14 +1035,16 @@ class BackingSynchronizer implements DataUser {
         initializationSource: boolean,
         saveOnInit: boolean,
         saveOnUpdate: boolean,
-        saveAtEnd: boolean
+        saveAtEnd: boolean,
+        updateFromBacking: boolean,
     };
 
     constructor(upstream: DataSource, backing: DataBacking, options: {
         initializationSource?: boolean,
         saveOnInit?: boolean,
         saveOnUpdate?: boolean,
-        saveAtEnd?: boolean
+        saveAtEnd?: boolean,
+        updateFromBacking?: boolean,
     }={}) {
         this.upstream = upstream;
         this.events = new EventReciever(this);
@@ -1026,8 +1053,16 @@ class BackingSynchronizer implements DataUser {
             initializationSource: false,
             saveOnInit: true,
             saveOnUpdate: true,
-            saveAtEnd: true
+            saveAtEnd: true,
+            updateFromBacking: false,
         }, options);
+        if (this.options.updateFromBacking) {
+            this.backing.updateCallback = this._backingUpdate.bind(this);
+        }
+    }
+
+    async _backingUpdate(path: MPath): Promise<void> {
+        await this.upstream.setData(path, await this.backing.loadData(path));
     }
 
     async start(): Promise<boolean> {
@@ -1104,6 +1139,8 @@ class UserRecord {
 
     onRequest(request: GenericRequest) {}
 
+    recordEvent(event: MEvent) {}
+
     close() {}
 }
 
@@ -1111,6 +1148,8 @@ class HTTPUserRecord extends UserRecord {
     refreshTime: number;
     deregisterFn: () => void;
     deregisterTimeout: ReturnType<typeof setTimeout> | undefined;
+
+    events: MEvent[] = [];
 
     constructor(refreshTime: number, deregisterFn: () => void) {
         super();
@@ -1131,6 +1170,16 @@ class HTTPUserRecord extends UserRecord {
 
     onRequest(request: GenericRequest) {
         this.refreshTimeout();
+    }
+
+    recordEvent(event: MEvent) {
+        this.events.push(event);
+    }
+
+    takeUpdates(): any {
+        let result = this.events;
+        this.events = [];
+        return result;
     }
 
     close() {
@@ -1262,7 +1311,7 @@ abstract class ServerSynchronizer implements DataUser {
     }
 }
 
-class HTTPServerSynchronizer extends ServerSynchronizer {
+class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     server: http.Server;
     options: {
         auth: boolean,
@@ -1291,6 +1340,16 @@ class HTTPServerSynchronizer extends ServerSynchronizer {
         return new HTTPUserRecord(this.options.refreshTime, () => {
             this.users.delete(uid);
         });
+    }
+
+    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | undefined): Promise<GenericResponse> {
+        if (user !== undefined && request.action === "/updates") {
+            return {
+                status: 200,
+                body: JSON.stringify((user as HTTPUserRecord).takeUpdates())
+            };
+        }
+        return super.handleRequestPastAuth(request, user);
     }
 
     async _serveFn(req: http.IncomingMessage, res: http.ServerResponse) {
@@ -1335,6 +1394,13 @@ class HTTPServerSynchronizer extends ServerSynchronizer {
         return true;
     }
 
+    async update(event: UpdateMEvent): Promise<boolean> {
+        for (let user of this.users.values()) {
+            (user as HTTPUserRecord).recordEvent(event);
+        }
+        return true;
+    }
+
     async end(): Promise<boolean> {
         this.server.close();
         return true;
@@ -1370,10 +1436,10 @@ class DataRoot implements DataSource {
 
     constructor(backing: DataBacking) {
         this.backing = backing;
-        backing.updateCallback = this.triggerupdate.bind(this);
+        backing.updateCallback = this.triggerUpdate.bind(this);
     }
     
-    triggerupdate(path: MPath): Promise<void> {
+    triggerUpdate(path: MPath): Promise<void> {
         return sendEvent(this, {type: "update", path});
     }
 
@@ -1416,7 +1482,7 @@ class DataRoot implements DataSource {
 
     async setData(path: MPath, value: MData): Promise<void> {
         await this.backing.saveData(path, value);
-        await this.triggerupdate(path);
+        await this.triggerUpdate(path);
     }
 }
 

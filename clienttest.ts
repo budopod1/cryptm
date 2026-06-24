@@ -16,7 +16,8 @@ async function main() {
     let root = new DataRoot(rootBacking);
     let clientBacking = new HTTPClientBacking("http://127.0.0.1:1912",
         {auth: true, keyinfo: keyring.get("main")});
-    let server = new BackingSynchronizer(root, clientBacking, {initializationSource: true});
+    let server = new BackingSynchronizer(root, clientBacking,
+        {initializationSource: true});
 
     await runCLI(root);
 }
