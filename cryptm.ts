@@ -482,35 +482,53 @@ class FileSystemBacking implements DataBacking {
     }
 }
 
+class ResponseStatusError {
+    response: GenericResponse;
+
+    constructor(response: GenericResponse) {
+        this.response = response;
+    }
+}
+
 abstract class ClientBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     abstract options: {
         auth: boolean,
-        keyinfo: KeyInfo | undefined
+        keyinfo: KeyInfo | undefined,
+        maxRetires: number,
     };
+
+    status: SourceStatus | undefined;
 
     uid: string | null = null;
 
     abstract sendRequestDirect(request: GenericRequest): Promise<GenericResponse>;
 
-    async start(): Promise<void> {
+    start(): Promise<void> {
+        return this.register();
+    }
+
+    async register(): Promise<void> {
         let response = await this.sendRequestDirect({
             action: "/register",
             method: "POST",
             params: {},
             body: new Uint8Array()
         });
-        let registrationData = JSON.parse(response.body as string);
-        this.uid = registrationData.uid;
+        this.handleRegistrationData(JSON.parse(response.body as string));
     }
 
-    async sendRequestWrapped(request: GenericRequest): Promise<GenericResponse> {
+    handleRegistrationData(data: any) {
+        this.uid = data.uid;
+    }
+
+    async wrapRequest(request: GenericRequest): Promise<GenericRequest> {
         if (this.options.auth) {
-            if (this.uid === null) {
-                throw new Error("Cannot make authorized request before authentication");
-            }
-            request.params.uid = this.uid;
+            request = {...request};
+            request.params = {...request.params};
+            if (this.uid === null) await this.register();
+            request.params.uid = this.uid!;
             request.params.mid = randomString(16);
             let sigBuffer = await crypto.subtle.sign(
                 "HMAC", await this.options.keyinfo!.forHMAC(),
@@ -518,15 +536,40 @@ abstract class ClientBacking implements DataBacking {
             );
             request.params.signature = toBase64(new Uint8Array(sigBuffer));
         }
-        return this.sendRequestDirect(request);
+        return request;
+    }
+
+    async sendRequestWrapped(request: GenericRequest): Promise<GenericResponse> {
+        let retries = 0;
+        while (true) {
+            let wrappedRequest = await this.wrapRequest(request);
+            try {
+                return await this.sendRequestDirect(wrappedRequest);
+            } catch (e) {
+                if (this.options.auth
+                    && e instanceof ResponseStatusError
+                    && e.response.status === 401) {
+                    // 401 Unauthorized
+                    // serveral things could have happened
+                    // therefore void the current registration
+                    this.uid = null;
+                    if (retries++ < this.options.maxRetires)
+                        continue;
+                }
+                throw e;
+            }
+        }
     }
 
     async getStatus(): Promise<SourceStatus> {
-        let response = await this.sendRequestWrapped({
-            action: "/status", method: "GET", params: {},
-            body: new Uint8Array(),
-        });
-        return response.body as SourceStatus;
+        if (this.status !== SourceStatus.INIT) {
+            let response = await this.sendRequestWrapped({
+                action: "/status", method: "GET", params: {},
+                body: new Uint8Array(),
+            });
+            this.status = response.body as SourceStatus;
+        }
+        return this.status;
     }
 
     async loadData(path: MPath): Promise<MData> {
@@ -545,6 +588,13 @@ abstract class ClientBacking implements DataBacking {
             body: serializeMData(value),
         });
     }
+
+    async sendNoop(): Promise<void> {
+        await this.sendRequestWrapped({
+            action: "/noop", method: "POST", params: {},
+            body: new Uint8Array(),
+        });
+    }
 }
 
 class HTTPClientBacking extends ClientBacking {
@@ -552,18 +602,39 @@ class HTTPClientBacking extends ClientBacking {
 
     options: {
         auth: boolean,
-        keyinfo: KeyInfo | undefined
+        keyinfo: KeyInfo | undefined,
+        maxRetires: number,
+        refreshFraction: number,
     };
+
+    refreshTime: number | undefined;
+    refreshTimeout: ReturnType<typeof setTimeout> | undefined;
 
     constructor(baseURL: string, options: object={}) {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
-            auth: false, keyinfo: undefined
+            auth: false, keyinfo: undefined, maxRetires: 1,
+            refreshFraction: 0.75
         }, options);
     }
 
+    resetRefreshTimeout() {
+        clearTimeout(this.refreshTimeout);
+        if (this.uid === null) return;
+        if (this.refreshTime === undefined || this.refreshTime < 0) return;
+        let time = this.refreshTime * this.options.refreshFraction;
+        this.refreshTimeout = setTimeout(this.sendNoop.bind(this), time);
+    }
+
+    handleRegistrationData(data: any) {
+        super.handleRegistrationData(data);
+        this.refreshTime = data.refreshTime;
+        this.resetRefreshTimeout();
+    }
+
     async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
+        this.resetRefreshTimeout();
         let fullURL = (this.baseURL + request.action + "?"
             + new URLSearchParams(request.params).toString());
         let response = await fetch(fullURL, {
@@ -575,9 +646,20 @@ class HTTPClientBacking extends ClientBacking {
             body: isText ? await response.text() : await response.bytes()
         };
         if (!response.ok) {
-            throw genericResponse;
+            throw new ResponseStatusError(genericResponse);
         }
         return genericResponse;
+    }
+
+    async end(): Promise<void> {
+        if (this.uid !== null) {
+            await this.sendRequestWrapped({
+                action: "/deregister",
+                method: "POST",
+                params: {},
+                body: new Uint8Array()
+            });
+        }
     }
 }
 
@@ -1002,6 +1084,8 @@ class UserRecord {
         return {};
     }
 
+    onRequest(request: GenericRequest) {}
+
     close() {}
 }
 
@@ -1018,12 +1102,17 @@ class HTTPUserRecord extends UserRecord {
     }
 
     refreshTimeout() {
+        if (this.refreshTime < 0) return;
         clearTimeout(this.deregisterTimeout);
         this.deregisterTimeout = setTimeout(this.deregisterFn, this.refreshTime);
     }
 
     registrationData(): object {
         return {refreshTime: this.refreshTime};
+    }
+
+    onRequest(request: GenericRequest) {
+        this.refreshTimeout();
     }
 
     close() {
@@ -1065,7 +1154,7 @@ abstract class ServerSynchronizer implements DataUser {
         }
     }
 
-    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | null): Promise<GenericResponse> {
+    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | undefined): Promise<GenericResponse> {
         if (request.action === "/status") {
             return {status: 200, body: await this.upstream.getStatus()};
         } else if (request.action === "/get") {
@@ -1098,11 +1187,13 @@ abstract class ServerSynchronizer implements DataUser {
             return {status: 200, body: "Success"};
         } else if (request.action === "/noop") {
             return {status: 200, body: "Success"};
-        } else if (user !== null && request.action === "/deregister") {
+        } else if (user !== undefined && request.action === "/deregister") {
             user.close();
             this.users.delete(request.params.uid);
+            return {status: 200, body: "Success"};
+        } else {
+            return {status: 404, body: "Invalid path"};
         }
-        return {status: 404, body: "Invalid path"};
     }
     
     async handleRequest(request: GenericRequest): Promise<GenericResponse> {
@@ -1110,7 +1201,7 @@ abstract class ServerSynchronizer implements DataUser {
             console.log(request.method + " " + request.action
                 + "?" + new URLSearchParams(request.params).toString());
         }
-        let user: UserRecord | null = null;
+        let user: UserRecord | undefined;
         if (this.options.auth) {
             let response = await this.handleUnauthorizedRequest(request);
             if (response !== null) return response;
@@ -1119,10 +1210,10 @@ abstract class ServerSynchronizer implements DataUser {
                 return {status: 401, body: "User id required"};
             }
             let uid = request.params.uid;
-            if (!this.users.has(uid)) {
+            user = this.users.get(uid);
+            if (user === undefined) {
                 return {status: 401, body: "Requested user id not found"};
             }
-            user = this.users.get(uid)!;
             if (!("mid" in request.params)) {
                 return {status: 400, body: "Message id required"};
             }
@@ -1147,6 +1238,7 @@ abstract class ServerSynchronizer implements DataUser {
             if (!success) {
                 return {status: 401, body: "Invalid signature"};
             }
+            user.onRequest(request);
         }
         return this.handleRequestPastAuth(request, user);
     }
