@@ -502,11 +502,13 @@ abstract class ClientBacking implements DataBacking {
         auth: boolean,
         keyinfo: KeyInfo | undefined,
         maxRetires: number,
+        counterVerification: boolean,
     };
 
     status: SourceStatus | undefined;
 
     uid: string | null = null;
+    counter: number = 0;
 
     abstract sendRequestDirect(request: GenericRequest): Promise<GenericResponse>;
 
@@ -526,6 +528,7 @@ abstract class ClientBacking implements DataBacking {
 
     handleRegistrationData(data: any) {
         this.uid = data.uid;
+        this.counter = 0;
     }
 
     async wrapRequest(request: GenericRequest): Promise<GenericRequest> {
@@ -533,6 +536,9 @@ abstract class ClientBacking implements DataBacking {
             request = {...request};
             request.params = {...request.params};
             if (this.uid === null) await this.register();
+            if (this.options.counterVerification) {
+                request.params.counter = this.counter.toString();
+            }
             request.params.uid = this.uid!;
             request.params.mid = randomString(16);
             let sigBuffer = await crypto.subtle.sign(
@@ -544,12 +550,19 @@ abstract class ClientBacking implements DataBacking {
         return request;
     }
 
+    voidRegistration() {
+        this.uid = null;
+        this.counter = 0;
+    }
+
     async sendRequestWrapped(request: GenericRequest): Promise<GenericResponse> {
         let retries = 0;
         while (true) {
             let wrappedRequest = await this.wrapRequest(request);
             try {
-                return await this.sendRequestDirect(wrappedRequest);
+                let response = await this.sendRequestDirect(wrappedRequest);
+                this.counter++;
+                return response;
             } catch (e) {
                 if (this.options.auth
                     && e instanceof ResponseStatusError
@@ -557,7 +570,7 @@ abstract class ClientBacking implements DataBacking {
                     // 401 Unauthorized
                     // serveral things could have happened
                     // therefore void the current registration
-                    this.uid = null;
+                    this.voidRegistration();
                     if (retries++ < this.options.maxRetires)
                         continue;
                 }
@@ -609,6 +622,7 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
         auth: boolean,
         keyinfo: KeyInfo | undefined,
         maxRetires: number,
+        counterVerification: boolean,
         refreshFraction: number,
         updateIntervalTime: number | undefined,
     };
@@ -620,6 +634,7 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
         auth?: boolean,
         keyinfo?: KeyInfo | undefined,
         maxRetires?: number,
+        counterVerification?: boolean,
         refreshFraction?: number,
         updateIntervalTime?: number | undefined,
     }={}) {
@@ -627,7 +642,8 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
             auth: false, keyinfo: undefined, maxRetires: 1,
-            refreshFraction: 0.75, updateIntervalTime: undefined
+            counterVerification: false, refreshFraction: 0.75,
+            updateIntervalTime: undefined
         }, options);
     }
 
@@ -1133,11 +1149,15 @@ function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer
 class UserRecord {
     mids: Set<string> = new Set();
 
+    counter: number = 0;
+
     registrationData(): object {
         return {};
     }
 
-    onRequest(request: GenericRequest) {}
+    onRequest(request: GenericRequest) {
+        this.counter++;
+    }
 
     recordEvent(event: MEvent) {}
 
@@ -1169,6 +1189,7 @@ class HTTPUserRecord extends UserRecord {
     }
 
     onRequest(request: GenericRequest) {
+        super.onRequest(request);
         this.refreshTimeout();
     }
 
@@ -1286,11 +1307,11 @@ abstract class ServerSynchronizer implements DataUser {
             }
             let mid = request.params.mid;
             if (user.mids.has(mid)) {
-                return {status: 403, body: "Repeat message id is not allowed"};
+                return {status: 401, body: "Repeat message id is not allowed"};
             }
             user.mids.add(mid);
             if (!("signature" in request.params)) {
-                return {status: 403, body: "Message signature is required"};
+                return {status: 401, body: "Message signature is required"};
             }
             let signatureStr = request.params.signature;
             let signature = fromBase64(signatureStr);
@@ -1304,6 +1325,15 @@ abstract class ServerSynchronizer implements DataUser {
             );
             if (!success) {
                 return {status: 401, body: "Invalid signature"};
+            }
+            if ("counter" in request.params) {
+                let counter = parseInt(request.params.counter);
+                if (Number.isNaN(counter)) {
+                    return {status: 400, body: "Counter must be an integer"};
+                }
+                if (user.counter < counter) {
+                    return {status: 400, body: "Counter indicates dropped messages"};
+                }
             }
             user.onRequest(request);
         }
