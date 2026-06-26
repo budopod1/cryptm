@@ -499,8 +499,8 @@ abstract class ClientBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     abstract options: {
-        auth: boolean,
-        keyinfo: KeyInfo | undefined,
+        authKey: KeyInfo | undefined,
+        tunnelingKey: KeyInfo | undefined,
         maxRetires: number,
         counterVerification: boolean,
     };
@@ -516,6 +516,12 @@ abstract class ClientBacking implements DataBacking {
         return this.register();
     }
 
+    checkResponseStatus(response: GenericResponse) {
+        if (response.status < 200 && response.status >= 300) {
+            throw new ResponseStatusError(response);
+        }
+    }
+
     async register(): Promise<void> {
         let response = await this.sendRequestDirect({
             action: "/register",
@@ -523,6 +529,7 @@ abstract class ClientBacking implements DataBacking {
             params: {},
             body: new Uint8Array()
         });
+        this.checkResponseStatus(response);
         this.handleRegistrationData(JSON.parse(response.body as string));
     }
 
@@ -532,7 +539,16 @@ abstract class ClientBacking implements DataBacking {
     }
 
     async wrapRequest(request: GenericRequest): Promise<GenericRequest> {
-        if (this.options.auth) {
+        if (this.options.tunnelingKey !== undefined) {
+            let innerData = request as unknown as MData;
+            request = {
+                action: "/tunnel",
+                method: "POST",
+                params: {},
+                body: await encryptData(innerData, this.options.tunnelingKey)
+            };
+        }
+        if (this.options.authKey !== undefined) {
             request = {...request};
             request.params = {...request.params};
             if (this.uid === null) await this.register();
@@ -542,12 +558,21 @@ abstract class ClientBacking implements DataBacking {
             request.params.uid = this.uid!;
             request.params.mid = randomString(16);
             let sigBuffer = await crypto.subtle.sign(
-                "HMAC", await this.options.keyinfo!.forHMAC(),
+                "HMAC", await this.options.authKey.forHMAC(),
                 byteSignatureOfRequest(request)
             );
             request.params.signature = toBase64(new Uint8Array(sigBuffer));
         }
         return request;
+    }
+
+    async unwrapResponse(response: GenericResponse): Promise<GenericResponse> {
+        if (this.options.tunnelingKey !== undefined && response.status === 200) {
+            return await decryptData(
+                response.body, this.options.tunnelingKey
+            ) as unknown as GenericResponse;
+        }
+        return response;
     }
 
     voidRegistration() {
@@ -559,23 +584,19 @@ abstract class ClientBacking implements DataBacking {
         let retries = 0;
         while (true) {
             let wrappedRequest = await this.wrapRequest(request);
-            try {
-                let response = await this.sendRequestDirect(wrappedRequest);
-                this.counter++;
-                return response;
-            } catch (e) {
-                if (this.options.auth
-                    && e instanceof ResponseStatusError
-                    && e.response.status === 401) {
-                    // 401 Unauthorized
-                    // serveral things could have happened
-                    // therefore void the current registration
-                    this.voidRegistration();
-                    if (retries++ < this.options.maxRetires)
-                        continue;
-                }
-                throw e;
+            let wrappedResponse = await this.sendRequestDirect(wrappedRequest);
+            let response = await this.unwrapResponse(wrappedResponse);
+            if (this.options.authKey !== undefined && response.status === 401) {
+                // 401 Unauthorized
+                // serveral things could have happened
+                // therefore void the current registration
+                this.voidRegistration();
+                if (retries++ < this.options.maxRetires)
+                    continue;
             }
+            this.checkResponseStatus(response);
+            this.counter++;
+            return response;
         }
     }
 
@@ -619,8 +640,8 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
     baseURL: string;
 
     options: {
-        auth: boolean,
-        keyinfo: KeyInfo | undefined,
+        authKey: KeyInfo | undefined,
+        tunnelingKey: KeyInfo | undefined,
         maxRetires: number,
         counterVerification: boolean,
         refreshFraction: number,
@@ -631,8 +652,8 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
     refreshTimeout: ReturnType<typeof setTimeout> | undefined;
 
     constructor(baseURL: string, options: {
-        auth?: boolean,
-        keyinfo?: KeyInfo | undefined,
+        authKey?: KeyInfo | undefined,
+        tunnelingKey?: KeyInfo | undefined,
         maxRetires?: number,
         counterVerification?: boolean,
         refreshFraction?: number,
@@ -641,7 +662,7 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
-            auth: false, keyinfo: undefined, maxRetires: 1,
+            authKey: undefined, tunnelingKey: undefined, maxRetires: 1,
             counterVerification: false, refreshFraction: 0.75,
             updateIntervalTime: undefined
         }, options);
@@ -673,9 +694,6 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
             status: response.status,
             body: isText ? await response.text() : await response.bytes()
         };
-        if (!response.ok) {
-            throw new ResponseStatusError(genericResponse);
-        }
         return genericResponse;
     }
 
@@ -808,7 +826,7 @@ function alterDataWithPath(data: MData, path: MPath, value: MData): MData {
     return data;
 }
 
-function encryptData(data: MData, keyinfo: KeyInfo): Promise<MData> {
+function encryptData(data: MData, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
     let serialized = serializeMData(data);
     return encryptBytes(serialized, keyinfo);
 }
@@ -1213,9 +1231,9 @@ abstract class ServerSynchronizer implements DataUser {
     events: EventReciever;
 
     abstract options: {
-        auth: boolean,
-        keyinfo: KeyInfo | undefined,
-        logRequests: boolean
+        authKey: KeyInfo | undefined,
+        tunnelingKey: KeyInfo | undefined,
+        logRequests: boolean,
     };
 
     users: Map<string, UserRecord> = new Map();
@@ -1279,6 +1297,15 @@ abstract class ServerSynchronizer implements DataUser {
             user.close();
             this.users.delete(request.params.uid);
             return {status: 200, body: "Success"};
+        } else if (this.options.tunnelingKey !== undefined && request.action === "/tunnel") {
+            let innerRequest = await decryptData(
+                request.body, this.options.tunnelingKey
+            ) as unknown as GenericRequest;
+            let innerResponse = await this.handleRequestPastAuth(innerRequest, user);
+            let responseData = await encryptData(
+                innerResponse as unknown as MData, this.options.tunnelingKey
+            );
+            return {status: 200, body: responseData};
         } else {
             return {status: 404, body: "Invalid path"};
         }
@@ -1290,7 +1317,7 @@ abstract class ServerSynchronizer implements DataUser {
                 + "?" + new URLSearchParams(request.params).toString());
         }
         let user: UserRecord | undefined;
-        if (this.options.auth) {
+        if (this.options.authKey !== undefined) {
             let response = await this.handleUnauthorizedRequest(request);
             if (response !== null) return response;
 
@@ -1319,7 +1346,7 @@ abstract class ServerSynchronizer implements DataUser {
                 return {status: 400, body: "Malformed signature"};
             }
             let success = await crypto.subtle.verify(
-                "HMAC", await this.options.keyinfo!.forHMAC(),
+                "HMAC", await this.options.authKey.forHMAC(),
                 new Uint8Array(signature).buffer,
                 byteSignatureOfRequest(request)
             );
@@ -1344,15 +1371,16 @@ abstract class ServerSynchronizer implements DataUser {
 class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     server: http.Server;
     options: {
-        auth: boolean,
-        keyinfo: KeyInfo | undefined,
+        authKey: KeyInfo | undefined,
+        tunnelingKey: KeyInfo | undefined,
         logRequests: boolean,
-        refreshTime: number;
-        port: number
+        refreshTime: number,
+        port: number,
     };
 
     constructor(upstream: DataSource, options: {
-        auth?: boolean,
+        authKey?: KeyInfo | undefined,
+        tunnelingKey?: KeyInfo | undefined,
         keyinfo?: KeyInfo | undefined,
         logRequests?: boolean,
         refreshTime?: number;
@@ -1361,8 +1389,8 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
-            auth: false, keyinfo: undefined, logRequests: true,
-            refreshTime: 1000 * 60, port: 1912
+            authKey: undefined, tunnelingKey: undefined,
+            logRequests: true, refreshTime: 1000 * 60, port: 1912
         }, options);
     }
 
