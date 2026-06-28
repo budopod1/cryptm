@@ -15,7 +15,8 @@ async function main() {
     let rootBacking = new FileSystemBacking("clientdata", {ephemeral: true, ignoreInitial: true});
     let root = new DataRoot(rootBacking);
     let clientBacking = new HTTPClientBacking("http://127.0.0.1:1912", {
-        authKey: keyring.get("main"), tunnelingKey: keyring.get("main"), counterVerification: true
+        authKey: keyring.get("main"), serverAuthKey: keyring.get("main"),
+        repeatServerAuth: true, counterVerification: true,
     });
     let server = new BackingSynchronizer(root, clientBacking,
         {initializationSource: true});

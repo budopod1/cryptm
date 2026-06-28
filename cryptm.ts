@@ -9,7 +9,7 @@ if ("crypto" in globalThis) {
 import http from "http";
 import * as fs from "node:fs";
 import node_path from "node:path";
-import { send, stdin, stdout } from "node:process";
+import { stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
 import * as child_process from "node:child_process";
@@ -501,6 +501,8 @@ abstract class ClientBacking implements DataBacking {
     abstract options: {
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
+        repeatServerAuth: boolean,
         maxRetires: number,
         counterVerification: boolean,
     };
@@ -523,14 +525,41 @@ abstract class ClientBacking implements DataBacking {
     }
 
     async register(): Promise<void> {
+        let params: {challenge?: string, repeatServerAuth?: string} = {};
+        if (this.options.serverAuthKey !== undefined) {
+            params.challenge = randomString(16);
+        }
+        if (this.options.repeatServerAuth) {
+            params.repeatServerAuth = "true";
+        }
         let response = await this.sendRequestDirect({
             action: "/register",
             method: "POST",
-            params: {},
+            params,
             body: new Uint8Array()
         });
         this.checkResponseStatus(response);
-        this.handleRegistrationData(JSON.parse(response.body as string));
+        let registrationData = JSON.parse(response.body as string);
+
+        if (this.options.serverAuthKey !== undefined) {
+            if (registrationData.signature === undefined) {
+                throw new Error("Server did not prove authenticity");
+            }
+            let signature = fromBase64(registrationData.signature);
+            if (signature === null) {
+                throw new Error("Malformed server signature");
+            }
+            let success = await crypto.subtle.verify(
+                "HMAC", await this.options.serverAuthKey.forHMAC(),
+                new Uint8Array(signature).buffer,
+                byteSignatureOfRegistration(registrationData, params.challenge!)
+            );
+            if (!success) {
+                throw new Error("Invalid server signature");
+            }
+        }
+
+        this.handleRegistrationData(registrationData);
     }
 
     handleRegistrationData(data: any) {
@@ -566,10 +595,36 @@ abstract class ClientBacking implements DataBacking {
         return request;
     }
 
-    async unwrapResponse(response: GenericResponse): Promise<GenericResponse> {
-        if (this.options.tunnelingKey !== undefined && response.status === 200) {
+    async unwrapResponse(request: GenericRequest, response: GenericResponse): Promise<GenericResponse> {
+        if (this.options.repeatServerAuth) {
+            if (!(response.body instanceof Uint8Array)) {
+                throw new Error("Expected binary response for repeatServerAuth");
+            }
+            let ogBody = response.body as Uint8Array;
+            if (ogBody.length === 0) {
+                throw new Error("Unexpected empty response with repeatServerAuth");
+            }
+            let infoByte = ogBody[0];
+            let isBinBody = (infoByte & 1) === 1;
+            let signatureByteLen = infoByte >> 1;
+            if (ogBody.length < signatureByteLen + 1) {
+                throw new Error("Response not long enough for server auth signature");
+            }
+            let signature = ogBody.slice(1, 1 + signatureByteLen);
+            let bodyBytes = ogBody.slice(1 + signatureByteLen);
+            let body = isBinBody ? bodyBytes : new TextDecoder().decode(bodyBytes);
+            response = {status: response.status, body};
+            let success = await crypto.subtle.verify(
+                "HMAC", await this.options.serverAuthKey!.forHMAC(),
+                signature, byteSignatureOfResponse(response, request.params.mid)
+            );
+            if (!success) {
+                throw new Error("Server response has invalid signature");
+            }
+        }
+        if (request.action === "/tunnel" && response.status === 200) {
             return await decryptData(
-                response.body, this.options.tunnelingKey
+                response.body, this.options.tunnelingKey!
             ) as unknown as GenericResponse;
         }
         return response;
@@ -585,7 +640,7 @@ abstract class ClientBacking implements DataBacking {
         while (true) {
             let wrappedRequest = await this.wrapRequest(request);
             let wrappedResponse = await this.sendRequestDirect(wrappedRequest);
-            let response = await this.unwrapResponse(wrappedResponse);
+            let response = await this.unwrapResponse(wrappedRequest, wrappedResponse);
             if (this.options.authKey !== undefined && response.status === 401) {
                 // 401 Unauthorized
                 // serveral things could have happened
@@ -642,6 +697,8 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
     options: {
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
+        repeatServerAuth: boolean,
         maxRetires: number,
         counterVerification: boolean,
         refreshFraction: number,
@@ -654,6 +711,8 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
     constructor(baseURL: string, options: {
         authKey?: KeyInfo | undefined,
         tunnelingKey?: KeyInfo | undefined,
+        serverAuthKey?: KeyInfo | undefined,
+        repeatServerAuth?: boolean,
         maxRetires?: number,
         counterVerification?: boolean,
         refreshFraction?: number,
@@ -662,8 +721,13 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
-            authKey: undefined, tunnelingKey: undefined, maxRetires: 1,
-            counterVerification: false, refreshFraction: 0.75,
+            authKey: undefined,
+            tunnelingKey: undefined,
+            serverAuthKey: undefined,
+            repeatServerAuth: false,
+            maxRetires: 1,
+            counterVerification: false,
+            refreshFraction: 0.75,
             updateIntervalTime: undefined
         }, options);
     }
@@ -1164,10 +1228,26 @@ function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer
     });
 }
 
+function byteSignatureOfRegistration(data: any, challenge: string): Uint8Array<ArrayBuffer> {
+    data = {...data};
+    delete data.signature;
+    return serializeMData({data, challenge});
+}
+
+function byteSignatureOfResponse(response: GenericResponse, mid: string): Uint8Array<ArrayBuffer> {
+    return serializeMData({...response, mid});
+}
+
 class UserRecord {
+    wantsServerAuth: boolean;
+
     mids: Set<string> = new Set();
 
     counter: number = 0;
+
+    constructor(wantsServerAuth: boolean) {
+        this.wantsServerAuth = wantsServerAuth;
+    }
 
     registrationData(): object {
         return {};
@@ -1189,8 +1269,8 @@ class HTTPUserRecord extends UserRecord {
 
     events: MEvent[] = [];
 
-    constructor(refreshTime: number, deregisterFn: () => void) {
-        super();
+    constructor(wantsServerAuth: boolean, refreshTime: number, deregisterFn: () => void) {
+        super(wantsServerAuth);
         this.refreshTime = refreshTime;
         this.deregisterFn = deregisterFn;
         this.refreshTimeout();
@@ -1233,6 +1313,7 @@ abstract class ServerSynchronizer implements DataUser {
     abstract options: {
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
         logRequests: boolean,
     };
 
@@ -1243,18 +1324,32 @@ abstract class ServerSynchronizer implements DataUser {
         this.events = new EventReciever(this);
     }
 
-    makeUser(uid: string): UserRecord {
-        return new UserRecord();
+    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
+        return new UserRecord(wantsServerAuth);
     }
 
     async handleUnauthorizedRequest(request: GenericRequest): Promise<GenericResponse | null> {
         if (request.action === "/register") {
             let uid = randomString(16);
-            let user = this.makeUser(uid);
+            let user = this.makeUser(uid, request.params.repeatServerAuth === "true");
+            let responseData: any = {uid};
+            Object.assign(responseData, user.registrationData());
+
+            if ("challenge" in request.params) {
+                if (this.options.serverAuthKey === undefined) {
+                    return {status: 400, body: "Server does not support server auth"};
+                }
+                let challenge = request.params.challenge;
+                let sigBuffer = await crypto.subtle.sign(
+                    "HMAC", await this.options.serverAuthKey.forHMAC(),
+                    byteSignatureOfRegistration(responseData, challenge)
+                );
+                responseData.signature = toBase64(new Uint8Array(sigBuffer));
+            }
+
             this.users.set(uid, user);
-            return {status: 200, body: JSON.stringify({
-                uid, ...user.registrationData()
-            })};
+
+            return {status: 200, body: JSON.stringify(responseData)};
         } else {
             return null;
         }
@@ -1364,7 +1459,30 @@ abstract class ServerSynchronizer implements DataUser {
             }
             user.onRequest(request);
         }
-        return this.handleRequestPastAuth(request, user);
+
+        let response = await this.handleRequestPastAuth(request, user);
+        if (user?.wantsServerAuth) {
+            if (this.options.serverAuthKey === undefined) {
+                throw new Error("Cannot provide server auth without key");
+            }
+            let signature = await crypto.subtle.sign(
+                "HMAC", await this.options.serverAuthKey.forHMAC(),
+                byteSignatureOfResponse(response, request.params.mid)
+            );
+            let isBinBody = response.body instanceof Uint8Array;
+            let bodyBytes: Uint8Array;
+            if (isBinBody) {
+                bodyBytes = response.body as Uint8Array;
+            } else {
+                bodyBytes = new TextEncoder().encode(response.body as string);
+            }
+            response.body = mergeUint8Arrays([
+                [(isBinBody ? 1 : 0) + (signature.byteLength << 1)],
+                new Uint8Array(signature),
+                bodyBytes
+            ]);
+        }
+        return response;
     }
 }
 
@@ -1373,6 +1491,7 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     options: {
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
         logRequests: boolean,
         refreshTime: number,
         port: number,
@@ -1381,6 +1500,7 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     constructor(upstream: DataSource, options: {
         authKey?: KeyInfo | undefined,
         tunnelingKey?: KeyInfo | undefined,
+        serverAuthKey?: KeyInfo | undefined,
         keyinfo?: KeyInfo | undefined,
         logRequests?: boolean,
         refreshTime?: number;
@@ -1389,15 +1509,19 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
-            authKey: undefined, tunnelingKey: undefined,
-            logRequests: true, refreshTime: 1000 * 60, port: 1912
+            authKey: undefined,
+            tunnelingKey: undefined,
+            serverAuthKey: undefined,
+            logRequests: true,
+            refreshTime: 1000 * 60,
+            port: 1912,
         }, options);
     }
 
-    makeUser(uid: string): UserRecord {
-        return new HTTPUserRecord(this.options.refreshTime, () => {
-            this.users.delete(uid);
-        });
+    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
+        return new HTTPUserRecord(
+            wantsServerAuth, this.options.refreshTime, () => this.users.delete(uid)
+        );
     }
 
     async handleRequestPastAuth(request: GenericRequest, user: UserRecord | undefined): Promise<GenericResponse> {
