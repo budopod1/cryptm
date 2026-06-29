@@ -14,8 +14,7 @@ async function main() {
     let rootBacking = new FileSystemBacking("serverdata");
     let root = new DataRoot(rootBacking);
     let server = new HTTPServerSynchronizer(root, {
-        authKey: keyring.get("main"), serverAuthKey: keyring.get("main"),
-        repeatServerAuth: true,
+        authKey: keyring.get("main"), serverAuthKey: keyring.get("main")
     });
 
     await runCLI(root);

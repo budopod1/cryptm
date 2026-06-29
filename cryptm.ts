@@ -514,8 +514,8 @@ abstract class ClientBacking implements DataBacking {
 
     abstract sendRequestDirect(request: GenericRequest): Promise<GenericResponse>;
 
-    start(): Promise<void> {
-        return this.register();
+    async start(): Promise<void> {
+        if (this.options.authKey !== undefined) this.register();
     }
 
     checkResponseStatus(response: GenericResponse) {
