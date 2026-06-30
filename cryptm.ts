@@ -9,6 +9,7 @@ if ("crypto" in globalThis) {
 import http from "http";
 import * as fs from "node:fs";
 import node_path from "node:path";
+import { WebSocketServer } from "ws";
 import { stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
 import * as fs_promises from "node:fs/promises";
@@ -509,13 +510,14 @@ abstract class ClientBacking implements DataBacking {
 
     status: SourceStatus | undefined;
 
+    registrationPromise: Promise<void> | null = null;
     uid: string | null = null;
     counter: number = 0;
 
     abstract sendRequestDirect(request: GenericRequest): Promise<GenericResponse>;
 
     async start(): Promise<void> {
-        if (this.options.authKey !== undefined) this.register();
+        if (this.options.authKey !== undefined) this.ensureRegistration();
     }
 
     checkResponseStatus(response: GenericResponse) {
@@ -524,7 +526,14 @@ abstract class ClientBacking implements DataBacking {
         }
     }
 
-    async register(): Promise<void> {
+    ensureRegistration(): Promise<void> {
+        if (this.registrationPromise === null) {
+            this.registrationPromise = this._register();
+        }
+        return this.registrationPromise;
+    }
+
+    async _register(): Promise<void> {
         let params: {challenge?: string, repeatServerAuth?: string} = {};
         if (this.options.serverAuthKey !== undefined) {
             params.challenge = randomString(16);
@@ -580,7 +589,7 @@ abstract class ClientBacking implements DataBacking {
         if (this.options.authKey !== undefined) {
             request = {...request};
             request.params = {...request.params};
-            if (this.uid === null) await this.register();
+            if (this.uid === null) await this.ensureRegistration();
             if (this.options.counterVerification) {
                 request.params.counter = this.counter.toString();
             }
@@ -631,6 +640,7 @@ abstract class ClientBacking implements DataBacking {
     }
 
     voidRegistration() {
+        this.registrationPromise = null;
         this.uid = null;
         this.counter = 0;
     }
@@ -792,6 +802,124 @@ class HTTPClientBacking extends ClientBacking implements DataBacking {
                 params: {},
                 body: new Uint8Array()
             });
+        }
+    }
+}
+
+interface WSRequest {
+    request: GenericRequest,
+    mid: string
+}
+
+interface InProgressWSRequest {
+    wsRequest: WSRequest,
+    resolve: (response: GenericResponse) => void,
+    reject: (reason?: string) => void,
+}
+
+interface WSResponse {
+    response: GenericResponse,
+    mid: string | null
+}
+
+class WSClientBacking extends ClientBacking implements DataBacking {
+    url: string;
+
+    options: {
+        authKey: KeyInfo,
+        tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
+        repeatServerAuth: boolean,
+        maxRetires: number,
+        counterVerification: boolean,
+    };
+
+    ws: WebSocket | null = null;
+    openPromise: Promise<void> | null = null;
+
+    inProgress: Map<string, InProgressWSRequest> = new Map();
+
+    constructor(url: string, options: {
+        authKey: KeyInfo,
+        tunnelingKey?: KeyInfo | undefined,
+        serverAuthKey?: KeyInfo | undefined,
+        repeatServerAuth?: boolean,
+        maxRetires?: number,
+        counterVerification?: boolean,
+    }) {
+        super();
+        this.url = url;
+        this.options = Object.assign({}, {
+            tunnelingKey: undefined,
+            serverAuthKey: undefined,
+            repeatServerAuth: false,
+            maxRetires: 1,
+            counterVerification: false,
+        }, options);
+    }
+
+    handleMessage(msg: WSResponse) {
+        if (msg.mid === null) {
+            throw new Error("Not implemented!");
+        }
+        let request = this.inProgress.get(msg.mid);
+        if (request === undefined) {
+            throw new Error("Recieved invalid message id in response");
+        }
+        this.inProgress.delete(msg.mid);
+        request.resolve(msg.response);
+    }
+
+    voidWebSocket() {
+        this.openPromise = null;
+        this.ws = null;
+        this.voidRegistration();
+        for (let request of this.inProgress.values()) {
+            request.reject("Websocket voided before request completion");
+        }
+        this.inProgress.clear();
+    }
+
+    ensureOpen(): Promise<void> {
+        if (this.openPromise !== null) {
+            return this.openPromise;
+        }
+
+        let {resolve, reject, promise} = Promise.withResolvers<void>();
+        this.openPromise = promise;
+
+        this.ws = new WebSocket(this.url);
+        this.ws.binaryType = "arraybuffer";
+
+        this.ws.addEventListener("message", ((e: MessageEvent) => {
+            let data = new Uint8Array(e.data);
+            let response = deserializeToMData(data) as unknown as WSResponse;
+            this.handleMessage(response);
+        }).bind(this));
+
+        this.ws.addEventListener("open", () => resolve());
+        this.ws.addEventListener("error", () => reject("Websocket error"));
+        this.ws.addEventListener("close", (() => {
+            this.voidWebSocket();
+        }).bind(this));
+
+        return promise;
+    }
+
+    async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
+        await this.ensureOpen();
+        let {promise, resolve, reject} = Promise.withResolvers<GenericResponse>();
+        let mid = ("mid" in request.params) ? request.params.mid : randomString(16)+"!";
+        let wsRequest: WSRequest = {request, mid};
+        this.ws!.send(serializeMData(wsRequest as unknown as MData));
+        this.inProgress.set(mid, {wsRequest, resolve, reject});
+        return promise;
+    }
+
+    async end(): Promise<void> {
+        if (this.uid !== null) {
+            this.ws?.close();
+            this.voidWebSocket();
         }
     }
 }
@@ -1503,8 +1631,8 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
         serverAuthKey?: KeyInfo | undefined,
         keyinfo?: KeyInfo | undefined,
         logRequests?: boolean,
-        refreshTime?: number;
-        port?: number
+        refreshTime?: number,
+        port?: number,
     }={}) {
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
@@ -1585,6 +1713,67 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
 
     async end(): Promise<boolean> {
         this.server.close();
+        return true;
+    }
+}
+
+class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
+    server: WebSocketServer | undefined;
+
+    options: {
+        authKey: KeyInfo | undefined,
+        tunnelingKey: KeyInfo | undefined,
+        serverAuthKey: KeyInfo | undefined,
+        logRequests: boolean,
+        port: number,
+    };
+
+    constructor(upstream: DataSource, options: {
+        authKey?: KeyInfo | undefined,
+        tunnelingKey?: KeyInfo | undefined,
+        serverAuthKey?: KeyInfo | undefined,
+        keyinfo?: KeyInfo | undefined,
+        logRequests?: boolean,
+        port?: number,
+    }={}) {
+        super(upstream);
+        this.options = Object.assign({}, {
+            authKey: undefined,
+            tunnelingKey: undefined,
+            serverAuthKey: undefined,
+            logRequests: true,
+            port: 1913,
+        }, options);
+    }
+
+    handleConnection(ws: WebSocket) {
+        if (this.options.logRequests) {
+            console.log("New incoming connection...");
+        }
+        ws.binaryType = "arraybuffer";
+        ws.addEventListener("message", (async (e: MessageEvent) => {
+            let data = new Uint8Array(e.data);
+            let request = deserializeToMData(data) as unknown as WSRequest;
+            let response = await this.handleRequest(request.request);
+            let wsResponse: WSResponse = {mid: request.mid, response};
+            ws.send(serializeMData(wsResponse as unknown as MData));
+        }).bind(this));
+        ws.addEventListener("close", (() => {
+
+        }).bind(this));
+    }
+
+    async start(): Promise<boolean> {
+        this.server = new WebSocketServer({port: this.options.port});
+        this.server.on("connection", this.handleConnection.bind(this));
+        if (this.options.logRequests) {
+            console.log(`Server listening on port ${this.options.port}...`);
+        }
+        return true;
+    }
+
+    async end(): Promise<boolean> {
+        this.server!.close();
         return true;
     }
 }
@@ -1710,6 +1899,7 @@ export {
     MemoryDataBacking,
     FileSystemBacking,
     HTTPClientBacking,
+    WSClientBacking,
     EventAction,
     EventPolicy,
     StartMEvent,
@@ -1735,6 +1925,7 @@ export {
     ToSingleFileProxy,
     ServerSynchronizer,
     HTTPServerSynchronizer,
+    WSServerSynchronizer,
     BackingSynchronizer,
     DefaultInitializer,
     DataRoot,

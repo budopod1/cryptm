@@ -1,0 +1,27 @@
+import { argv } from "node:process";
+
+import {
+    FileSystemBacking,
+    DataRoot,
+    runCLI,
+    BackingSynchronizer,
+    WSClientBacking,
+    Keyring
+} from "./cryptm";
+
+async function main() {
+    let keyring = new Keyring({main: "test1"});
+
+    let rootBacking = new FileSystemBacking("clientdata", {ephemeral: true, ignoreInitial: true});
+    let root = new DataRoot(rootBacking);
+    let clientBacking = new WSClientBacking("http://127.0.0.1:1913", {
+        authKey: keyring.get("main")!, serverAuthKey: keyring.get("main"),
+        repeatServerAuth: true, counterVerification: true,
+    });
+    let server = new BackingSynchronizer(root, clientBacking,
+        {initializationSource: true});
+
+    await runCLI(root);
+}
+
+await main();
