@@ -819,8 +819,15 @@ interface InProgressWSRequest {
 
 interface WSResponse {
     response: GenericResponse,
-    mid: string | null
+    mid: string
 }
+
+interface WSEventMessage {
+    event: MEvent,
+    mid: null
+}
+
+type WSServerMessage = WSResponse | WSEventMessage;
 
 class WSClientBacking extends ClientBacking implements DataBacking {
     url: string;
@@ -832,6 +839,7 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         repeatServerAuth: boolean,
         maxRetires: number,
         counterVerification: boolean,
+        processUpdates: boolean,
     };
 
     ws: WebSocket | null = null;
@@ -846,6 +854,7 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         repeatServerAuth?: boolean,
         maxRetires?: number,
         counterVerification?: boolean,
+        processUpdates?: boolean,
     }) {
         super();
         this.url = url;
@@ -855,13 +864,11 @@ class WSClientBacking extends ClientBacking implements DataBacking {
             repeatServerAuth: false,
             maxRetires: 1,
             counterVerification: false,
+            processUpdates: false,
         }, options);
     }
 
-    handleMessage(msg: WSResponse) {
-        if (msg.mid === null) {
-            throw new Error("Not implemented!");
-        }
+    handleResponse(msg: WSResponse) {
         let request = this.inProgress.get(msg.mid);
         if (request === undefined) {
             throw new Error("Recieved invalid message id in response");
@@ -880,6 +887,17 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         this.inProgress.clear();
     }
 
+    handleEventMessage(msg: WSEventMessage) {
+        if (this.options.repeatServerAuth) {
+            throw new Error("Not implemented!");
+        }
+        let {event} = msg;
+        if (event.type === "update" && this.options.processUpdates
+            && this.updateCallback !== null) {
+            this.updateCallback(event.path);
+        }
+    }
+
     ensureOpen(): Promise<void> {
         if (this.openPromise !== null) {
             return this.openPromise;
@@ -891,17 +909,21 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         this.ws = new WebSocket(this.url);
         this.ws.binaryType = "arraybuffer";
 
-        this.ws.addEventListener("message", ((e: MessageEvent) => {
+        this.ws.addEventListener("message", e => {
             let data = new Uint8Array(e.data);
-            let response = deserializeToMData(data) as unknown as WSResponse;
-            this.handleMessage(response);
-        }).bind(this));
+            let msg = deserializeToMData(data) as unknown as WSServerMessage;
+            if (msg.mid === null) {
+                this.handleEventMessage(msg);
+            } else {
+                this.handleResponse(msg);
+            }
+        });
 
         this.ws.addEventListener("open", () => resolve());
         this.ws.addEventListener("error", () => reject("Websocket error"));
-        this.ws.addEventListener("close", (() => {
+        this.ws.addEventListener("close", () => {
             this.voidWebSocket();
-        }).bind(this));
+        });
 
         return promise;
     }
@@ -1223,11 +1245,11 @@ class DebouncerProxy implements DataProxy {
         } else {
             this._path = commonPath(this._path, event.path);
         }
-        this._timeout = setTimeout((() => {
+        this._timeout = setTimeout(() => {
             this._timeout = null;
             void sendEvent(this, {type: "update", path: this._path!});
             this._path = null;
-        }).bind(this), this.debounceTime);
+        }, this.debounceTime);
         return true;
     }
 }
@@ -1367,13 +1389,16 @@ function byteSignatureOfResponse(response: GenericResponse, mid: string): Uint8A
 }
 
 class UserRecord {
+    uid: string;
+
     wantsServerAuth: boolean;
 
     mids: Set<string> = new Set();
 
     counter: number = 0;
 
-    constructor(wantsServerAuth: boolean) {
+    constructor(uid: string, wantsServerAuth: boolean) {
+        this.uid = uid;
         this.wantsServerAuth = wantsServerAuth;
     }
 
@@ -1392,13 +1417,16 @@ class UserRecord {
 
 class HTTPUserRecord extends UserRecord {
     refreshTime: number;
-    deregisterFn: () => void;
+    deregisterFn: (user: HTTPUserRecord) => void;
     deregisterTimeout: ReturnType<typeof setTimeout> | undefined;
 
     events: MEvent[] = [];
 
-    constructor(wantsServerAuth: boolean, refreshTime: number, deregisterFn: () => void) {
-        super(wantsServerAuth);
+    constructor(
+        uid: string, wantsServerAuth: boolean, refreshTime: number,
+        deregisterFn: (user: HTTPUserRecord) => void
+    ) {
+        super(uid, wantsServerAuth);
         this.refreshTime = refreshTime;
         this.deregisterFn = deregisterFn;
         this.refreshTimeout();
@@ -1407,7 +1435,7 @@ class HTTPUserRecord extends UserRecord {
     refreshTimeout() {
         if (this.refreshTime < 0) return;
         clearTimeout(this.deregisterTimeout);
-        this.deregisterTimeout = setTimeout(this.deregisterFn, this.refreshTime);
+        this.deregisterTimeout = setTimeout(() => this.deregisterFn(this), this.refreshTime);
     }
 
     registrationData(): object {
@@ -1453,7 +1481,13 @@ abstract class ServerSynchronizer implements DataUser {
     }
 
     makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
-        return new UserRecord(wantsServerAuth);
+        return new UserRecord(uid, wantsServerAuth);
+    }
+
+    removeUser(user: UserRecord) {
+        if (this.users.delete(user.uid)) {
+            user.close();
+        }
     }
 
     async handleUnauthorizedRequest(request: GenericRequest): Promise<GenericResponse | null> {
@@ -1517,8 +1551,7 @@ abstract class ServerSynchronizer implements DataUser {
         } else if (request.action === "/noop") {
             return {status: 200, body: "Success"};
         } else if (user !== undefined && request.action === "/deregister") {
-            user.close();
-            this.users.delete(request.params.uid);
+            this.removeUser(user);
             return {status: 200, body: "Success"};
         } else if (this.options.tunnelingKey !== undefined && request.action === "/tunnel") {
             let innerRequest = await decryptData(
@@ -1648,7 +1681,8 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
 
     makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
         return new HTTPUserRecord(
-            wantsServerAuth, this.options.refreshTime, () => this.users.delete(uid)
+            uid, wantsServerAuth, this.options.refreshTime,
+            this.removeUser.bind(this)
         );
     }
 
@@ -1717,8 +1751,15 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     }
 }
 
+interface ServerWSConn {
+    ws: WebSocket,
+    userList: UserRecord[]
+}
+
 class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
     server: WebSocketServer | undefined;
+
+    conns: Set<ServerWSConn> = new Set();
 
     options: {
         authKey: KeyInfo | undefined,
@@ -1746,21 +1787,56 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
         }, options);
     }
 
+    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
+        throw new Error("Cannot makeUser on non-proxied WSServerSynchronizer");
+    }
+
+    withUserList(userList: UserRecord[]): WSServerSynchronizer {
+        let makeUserWrapped = (uid: string, wantsServerAuth: boolean) => {
+            let user = new UserRecord(uid, wantsServerAuth);
+            userList.push(user);
+            return user;
+        }
+        return new Proxy(this, {
+            get(target, prop, reciever) {
+                if (prop === "makeUser") {
+                    return makeUserWrapped;
+                }
+                return Reflect.get(target, prop, reciever);
+            }
+        });
+    }
+
     handleConnection(ws: WebSocket) {
         if (this.options.logRequests) {
             console.log("New incoming connection...");
         }
+
         ws.binaryType = "arraybuffer";
-        ws.addEventListener("message", (async (e: MessageEvent) => {
+
+        let userList: UserRecord[] = [];
+        let handleRequest = this.handleRequest.bind(this.withUserList(userList));
+
+        let conn = {
+            ws, userList
+        };
+        this.conns.add(conn);
+
+        ws.addEventListener("message", async e => {
             let data = new Uint8Array(e.data);
             let request = deserializeToMData(data) as unknown as WSRequest;
-            let response = await this.handleRequest(request.request);
+            let response = await handleRequest(request.request);
             let wsResponse: WSResponse = {mid: request.mid, response};
             ws.send(serializeMData(wsResponse as unknown as MData));
-        }).bind(this));
-        ws.addEventListener("close", (() => {
+        });
 
-        }).bind(this));
+        ws.addEventListener("close", () => {
+            for (let user of userList) {
+                this.removeUser(user);
+            }
+
+            this.conns.delete(conn);
+        });
     }
 
     async start(): Promise<boolean> {
@@ -1768,6 +1844,19 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
         this.server.on("connection", this.handleConnection.bind(this));
         if (this.options.logRequests) {
             console.log(`Server listening on port ${this.options.port}...`);
+        }
+        return true;
+    }
+
+    async update(event: UpdateMEvent): Promise<boolean> {
+        let eventMsg: WSEventMessage = {event, mid: null};
+        for (let conn of this.conns) {
+            if (this.options.authKey !== undefined && conn.userList.length === 0) {
+                // do not provide updates to unauthenticated connections if
+                // auth is enabled
+                continue;
+            }
+            conn.ws.send(serializeMData(eventMsg as unknown as MData));
         }
         return true;
     }
