@@ -533,20 +533,25 @@ abstract class ClientBacking implements DataBacking {
         return this.registrationPromise;
     }
 
-    async _register(): Promise<void> {
-        let params: {challenge?: string, repeatServerAuth?: string} = {};
-        if (this.options.serverAuthKey !== undefined) {
-            params.challenge = randomString(16);
-        }
-        if (this.options.repeatServerAuth) {
-            params.repeatServerAuth = "true";
-        }
-        let response = await this.sendRequestDirect({
+    makeRegistrationRequest(): GenericRequest {
+        let request: GenericRequest = {
             action: "/register",
             method: "POST",
-            params,
+            params: {},
             body: new Uint8Array()
-        });
+        };
+        if (this.options.serverAuthKey !== undefined) {
+            request.params.challenge = randomString(16);
+        }
+        if (this.options.repeatServerAuth) {
+            request.params.repeatServerAuth = "true";
+        }
+        return request;
+    }
+
+    async _register(): Promise<void> {
+        let request = this.makeRegistrationRequest();
+        let response = await this.sendRequestDirect(request);
         this.checkResponseStatus(response);
         let registrationData = JSON.parse(response.body as string);
 
@@ -561,7 +566,7 @@ abstract class ClientBacking implements DataBacking {
             let success = await crypto.subtle.verify(
                 "HMAC", await this.options.serverAuthKey.forHMAC(),
                 new Uint8Array(signature).buffer,
-                byteSignatureOfRegistration(registrationData, params.challenge!)
+                byteSignatureOfRegistration(registrationData, request.params.challenge)
             );
             if (!success) {
                 throw new Error("Invalid server signature");
@@ -824,7 +829,10 @@ interface WSResponse {
 
 interface WSEventMessage {
     event: MEvent,
-    mid: null
+    mid: null,
+    eid?: string,
+    challenge?: string,
+    signature?: Uint8Array,
 }
 
 type WSServerMessage = WSResponse | WSEventMessage;
@@ -844,6 +852,9 @@ class WSClientBacking extends ClientBacking implements DataBacking {
 
     ws: WebSocket | null = null;
     openPromise: Promise<void> | null = null;
+
+    issuedChallenges: Set<string> = new Set();
+    seenEIDs: Set<string> = new Set();
 
     inProgress: Map<string, InProgressWSRequest> = new Map();
 
@@ -868,6 +879,14 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         }, options);
     }
 
+    makeRegistrationRequest(): GenericRequest {
+        let request = super.makeRegistrationRequest();
+        if (request.params.challenge) {
+            this.issuedChallenges.add(request.params.challenge);
+        }
+        return request;
+    }
+
     handleResponse(msg: WSResponse) {
         let request = this.inProgress.get(msg.mid);
         if (request === undefined) {
@@ -887,11 +906,28 @@ class WSClientBacking extends ClientBacking implements DataBacking {
         this.inProgress.clear();
     }
 
-    handleEventMessage(msg: WSEventMessage) {
+    async handleEventMessage(msg: WSEventMessage): Promise<void> {
+        let {event, eid, challenge, signature} = msg;
         if (this.options.repeatServerAuth) {
-            throw new Error("Not implemented!");
+            if (!eid || !challenge || !signature) {
+                throw new Error("Server did not provide required server auth for event message");
+            }
+            if (!this.issuedChallenges.has(challenge)) {
+                throw new Error("Event message cannot use non issued challenge");
+            }
+            if (this.seenEIDs.has(eid)) {
+                throw new Error("Event message with repeat event id is illegal");
+            }
+            this.seenEIDs.add(eid);
+            let success = await crypto.subtle.verify(
+                "HMAC", await this.options.serverAuthKey!.forHMAC(),
+                new Uint8Array(signature).buffer,
+                byteSignatureOfWSEventMsg(msg)
+            );
+            if (!success) {
+                throw new Error("Event message has invalid signature");
+            }
         }
-        let {event} = msg;
         if (event.type === "update" && this.options.processUpdates
             && this.updateCallback !== null) {
             this.updateCallback(event.path);
@@ -929,11 +965,11 @@ class WSClientBacking extends ClientBacking implements DataBacking {
     }
 
     async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
-        await this.ensureOpen();
+        while (this.ws === null) await this.ensureOpen();
         let {promise, resolve, reject} = Promise.withResolvers<GenericResponse>();
         let mid = ("mid" in request.params) ? request.params.mid : randomString(16)+"!";
         let wsRequest: WSRequest = {request, mid};
-        this.ws!.send(serializeMData(wsRequest as unknown as MData));
+        this.ws.send(serializeMData(wsRequest as unknown as MData));
         this.inProgress.set(mid, {wsRequest, resolve, reject});
         return promise;
     }
@@ -1332,6 +1368,7 @@ class BackingSynchronizer implements DataUser {
     }
 
     async preEnd(): Promise<boolean> {
+        this.backing.updateCallback = null;
         if (this.options.saveAtEnd) {
             await this.backing.saveData([], await this.upstream.getData([]));
         }
@@ -1388,7 +1425,11 @@ function byteSignatureOfResponse(response: GenericResponse, mid: string): Uint8A
     return serializeMData({...response, mid});
 }
 
-class UserRecord {
+function byteSignatureOfWSEventMsg(msg: WSEventMessage): Uint8Array<ArrayBuffer> {
+    return serializeMData([msg.event, msg.eid, msg.challenge] as MData);
+}
+
+abstract class UserRecord {
     uid: string;
 
     wantsServerAuth: boolean;
@@ -1397,9 +1438,9 @@ class UserRecord {
 
     counter: number = 0;
 
-    constructor(uid: string, wantsServerAuth: boolean) {
+    constructor(uid: string, request: GenericRequest) {
         this.uid = uid;
-        this.wantsServerAuth = wantsServerAuth;
+        this.wantsServerAuth = request.params.repeatServerAuth === "true";
     }
 
     registrationData(): object {
@@ -1423,10 +1464,10 @@ class HTTPUserRecord extends UserRecord {
     events: MEvent[] = [];
 
     constructor(
-        uid: string, wantsServerAuth: boolean, refreshTime: number,
+        uid: string, request: GenericRequest, refreshTime: number,
         deregisterFn: (user: HTTPUserRecord) => void
     ) {
-        super(uid, wantsServerAuth);
+        super(uid, request);
         this.refreshTime = refreshTime;
         this.deregisterFn = deregisterFn;
         this.refreshTimeout();
@@ -1462,7 +1503,7 @@ class HTTPUserRecord extends UserRecord {
     }
 }
 
-abstract class ServerSynchronizer implements DataUser {
+abstract class ServerSynchronizer<TUser extends UserRecord> implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
@@ -1473,18 +1514,16 @@ abstract class ServerSynchronizer implements DataUser {
         logRequests: boolean,
     };
 
-    users: Map<string, UserRecord> = new Map();
+    users: Map<string, TUser> = new Map();
 
     constructor(upstream: DataSource) {
         this.upstream = upstream;
         this.events = new EventReciever(this);
     }
 
-    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
-        return new UserRecord(uid, wantsServerAuth);
-    }
+    abstract makeUser(uid: string, request: GenericRequest): TUser;
 
-    removeUser(user: UserRecord) {
+    removeUser(user: TUser) {
         if (this.users.delete(user.uid)) {
             user.close();
         }
@@ -1493,7 +1532,7 @@ abstract class ServerSynchronizer implements DataUser {
     async handleUnauthorizedRequest(request: GenericRequest): Promise<GenericResponse | null> {
         if (request.action === "/register") {
             let uid = randomString(16);
-            let user = this.makeUser(uid, request.params.repeatServerAuth === "true");
+            let user = this.makeUser(uid, request);
             let responseData: any = {uid};
             Object.assign(responseData, user.registrationData());
 
@@ -1517,7 +1556,7 @@ abstract class ServerSynchronizer implements DataUser {
         }
     }
 
-    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | undefined): Promise<GenericResponse> {
+    async handleRequestPastAuth(request: GenericRequest, user: TUser | undefined): Promise<GenericResponse> {
         if (request.action === "/status") {
             return {status: 200, body: await this.upstream.getStatus()};
         } else if (request.action === "/get") {
@@ -1572,7 +1611,7 @@ abstract class ServerSynchronizer implements DataUser {
             console.log(request.method + " " + request.action
                 + "?" + new URLSearchParams(request.params).toString());
         }
-        let user: UserRecord | undefined;
+        let user: TUser | undefined;
         if (this.options.authKey !== undefined) {
             let response = await this.handleUnauthorizedRequest(request);
             if (response !== null) return response;
@@ -1647,7 +1686,7 @@ abstract class ServerSynchronizer implements DataUser {
     }
 }
 
-class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
+class HTTPServerSynchronizer extends ServerSynchronizer<HTTPUserRecord> implements DataUser {
     server: http.Server;
     options: {
         authKey: KeyInfo | undefined,
@@ -1657,6 +1696,8 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
         refreshTime: number,
         port: number,
     };
+
+    users: Map<string, HTTPUserRecord> = new Map();
 
     constructor(upstream: DataSource, options: {
         authKey?: KeyInfo | undefined,
@@ -1679,18 +1720,18 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
         }, options);
     }
 
-    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
+    makeUser(uid: string, request: GenericRequest): HTTPUserRecord {
         return new HTTPUserRecord(
-            uid, wantsServerAuth, this.options.refreshTime,
+            uid, request, this.options.refreshTime,
             this.removeUser.bind(this)
         );
     }
 
-    async handleRequestPastAuth(request: GenericRequest, user: UserRecord | undefined): Promise<GenericResponse> {
+    async handleRequestPastAuth(request: GenericRequest, user: HTTPUserRecord | undefined): Promise<GenericResponse> {
         if (user !== undefined && request.action === "/updates") {
             return {
                 status: 200,
-                body: JSON.stringify((user as HTTPUserRecord).takeUpdates())
+                body: JSON.stringify(user.takeUpdates())
             };
         }
         return super.handleRequestPastAuth(request, user);
@@ -1740,7 +1781,7 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
 
     async update(event: UpdateMEvent): Promise<boolean> {
         for (let user of this.users.values()) {
-            (user as HTTPUserRecord).recordEvent(event);
+            user.recordEvent(event);
         }
         return true;
     }
@@ -1751,12 +1792,23 @@ class HTTPServerSynchronizer extends ServerSynchronizer implements DataUser {
     }
 }
 
-interface ServerWSConn {
-    ws: WebSocket,
-    userList: UserRecord[]
+class WSUserRecord extends UserRecord {
+    wantsEventTunnel: boolean;
+    challenge: string | undefined;
+
+    constructor(uid: string, request: GenericRequest) {
+        super(uid, request);
+        this.wantsEventTunnel = request.params.eventTunnel === "true";
+        this.challenge = request.params.challenge;
+    }
 }
 
-class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
+interface ServerWSConn {
+    ws: WebSocket,
+    userList: WSUserRecord[]
+}
+
+class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> implements DataUser {
     server: WebSocketServer | undefined;
 
     conns: Set<ServerWSConn> = new Set();
@@ -1768,6 +1820,8 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
         logRequests: boolean,
         port: number,
     };
+
+    users: Map<string, WSUserRecord> = new Map();
 
     constructor(upstream: DataSource, options: {
         authKey?: KeyInfo | undefined,
@@ -1787,13 +1841,13 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
         }, options);
     }
 
-    makeUser(uid: string, wantsServerAuth: boolean): UserRecord {
+    makeUser(uid: string, request: GenericRequest): WSUserRecord {
         throw new Error("Cannot makeUser on non-proxied WSServerSynchronizer");
     }
 
-    withUserList(userList: UserRecord[]): WSServerSynchronizer {
-        let makeUserWrapped = (uid: string, wantsServerAuth: boolean) => {
-            let user = new UserRecord(uid, wantsServerAuth);
+    withUserList(userList: WSUserRecord[]): WSServerSynchronizer {
+        let makeUserWrapped = (uid: string, request: GenericRequest) => {
+            let user = new WSUserRecord(uid, request);
             userList.push(user);
             return user;
         }
@@ -1814,7 +1868,7 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
 
         ws.binaryType = "arraybuffer";
 
-        let userList: UserRecord[] = [];
+        let userList: WSUserRecord[] = [];
         let handleRequest = this.handleRequest.bind(this.withUserList(userList));
 
         let conn = {
@@ -1848,15 +1902,33 @@ class WSServerSynchronizer extends ServerSynchronizer implements DataUser {
         return true;
     }
 
+    async sendEventMsg(conn: ServerWSConn, event: UpdateMEvent): Promise<void> {
+        if (this.options.authKey !== undefined && conn.userList.length === 0) {
+            // do not provide updates to unauthenticated connections if
+            // auth is enabled
+            return;
+        }
+        let msg: WSEventMessage = {event, mid: null};
+        let tunnel = conn.userList.some(user => user.wantsEventTunnel);
+        if (tunnel) {
+            throw new Error("Not implemented!");
+        }
+        let serverAuth = conn.userList.some(user => user.wantsServerAuth);
+        if (serverAuth) {
+            msg.eid = randomString(16);
+            msg.challenge = conn.userList[0].challenge;
+            let signature = await crypto.subtle.sign(
+                "HMAC", await this.options.serverAuthKey!.forHMAC(),
+                byteSignatureOfWSEventMsg(msg)
+            );
+            msg.signature = new Uint8Array(signature);
+        }
+        conn.ws.send(serializeMData(msg as unknown as MData));
+    }
+
     async update(event: UpdateMEvent): Promise<boolean> {
-        let eventMsg: WSEventMessage = {event, mid: null};
         for (let conn of this.conns) {
-            if (this.options.authKey !== undefined && conn.userList.length === 0) {
-                // do not provide updates to unauthenticated connections if
-                // auth is enabled
-                continue;
-            }
-            conn.ws.send(serializeMData(eventMsg as unknown as MData));
+            this.sendEventMsg(conn, event);
         }
         return true;
     }
