@@ -4,10 +4,10 @@ import {
     FileSystemBacking,
     DataRoot,
     runCLI,
-    BackingSynchronizer,
-    HTTPClientBacking,
-    Keyring
+    BackingSynchronizer
 } from "./cryptm";
+import { Keyring } from "./crypto";
+import { HTTPClientBacking } from "./http";
 
 async function main() {
     let keyring = new Keyring({main: "test1"});

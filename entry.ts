@@ -1,7 +1,6 @@
 import { argv } from "node:process";
 
 import {
-    Keyring,
     FileSystemBacking,
     DataRoot,
     EncryptionProxy,
@@ -12,6 +11,7 @@ import {
     DefaultInitializer,
     runCLI
 } from "./cryptm";
+import { Keyring } from "./crypto";
 
 async function main() {
     let keyring = new Keyring({main: argv[2] || "defaulttestkey"});

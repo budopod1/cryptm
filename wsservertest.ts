@@ -4,9 +4,9 @@ import {
     FileSystemBacking,
     DataRoot,
     runCLI,
-    WSServerSynchronizer,
-    Keyring
 } from "./cryptm";
+import { WSServerSynchronizer } from "./ws";
+import { Keyring } from "./crypto";
 
 async function main() {
     let keyring = new Keyring({main: "test1"});

@@ -1,345 +1,18 @@
-let crypto: Crypto;
-if ("crypto" in globalThis) {
-    crypto = globalThis.crypto;
-} else {
-    // @ts-ignore
-    crypto = (await import("node:crypto")).webcrypto;
-}
-
-import http from "http";
 import * as fs from "node:fs";
 import node_path from "node:path";
-import { WebSocketServer } from "ws";
 import { stdin, stdout } from "node:process";
 import * as readlinePromises from "node:readline/promises";
-import * as fs_promises from "node:fs/promises";
-import * as child_process from "node:child_process";
 
-interface SaltKey {
-    key: CryptoKey,
-    salt: Uint8Array
-}
+import { alterDataWithPath, commonPath, dataPathFromFSPath, deserializeToMData, fromBase64, getDataWithPath, isPathEncompassed, MData, mergeUint8Arrays, MPath, serializeMData, toBase64 } from "./utils";
+import { FileItem, FSItem, loadFSItem, saveFSItem, shredRecursive } from "./fs";
+import { decryptData, encryptData, KeyInfo, randomString } from "./crypto";
 
-interface DirItem {
-    type: "dir",
-    contents: {[key: string]: FSItem}
-}
-
-interface FileItem {
-    type: "file",
-    executable: boolean,
-    bytes: Uint8Array
-}
-
-type FSItem = DirItem | FileItem;
-
-async function loadFSItem(path: string): Promise<FSItem> {
-    let stat = await fs_promises.stat(path);
-    if (stat.isDirectory()) {
-        let contents: {[key: string]: FSItem} = {};
-        await Promise.all((await fs_promises.readdir(path)).map(async filename => {
-            contents[filename] = await loadFSItem(node_path.join(path, filename));
-        }));
-        let dirItem: DirItem = {
-            type: "dir",
-            contents
-        };
-        return dirItem;
-    } else if (stat.isFile()) {
-        let fileItem: FileItem = {
-            type: "file",
-            executable: (stat.mode & fs_promises.constants.S_IXUSR) !== 0,
-            bytes: new Uint8Array(await fs_promises.readFile(path))
-        };
-        return fileItem;
-    } else {
-        throw new Error(`Cannot load FS item ${path}`);
-    }
-}
-
-async function saveFSItem(path: string, item: FSItem): Promise<void> {
-    let stat;
-    try {
-        stat = await fs_promises.stat(path);
-    } catch {/* the file cannot be found */}
-    if (item.type === "dir") {
-        if (stat === undefined) {
-            await fs_promises.mkdir(path);
-        } else if (!stat.isDirectory()) {
-            await fs_promises.rm(path);
-            await fs_promises.mkdir(path);
-        }
-        let childNames = Object.keys(item.contents);
-        await Promise.all((await fs_promises.readdir(path)).map(async name => {
-            if (!childNames.includes(name)) {
-                await fs_promises.rm(node_path.join(path, name), {recursive: true});
-            }
-        }));
-        await Promise.all(Object.entries(item.contents).map(([name, item]) => 
-            saveFSItem(node_path.join(path, name), item)
-        ));
-    } else if (item.type === "file") {
-        if (stat !== undefined && !stat.isFile()) {
-            await fs_promises.rm(path, {recursive: true});
-        }
-        await fs_promises.writeFile(path, item.bytes);
-        let mode = stat ? stat.mode : 0o100664;
-        if (item.executable) {
-            mode |= fs_promises.constants.S_IXUSR;
-        } else {
-            mode &= ~fs_promises.constants.S_IXUSR;
-        }
-        await fs_promises.chmod(path, mode);
-    }
-}
-
-async function shredFile(file: string): Promise<void> {
-    let proc = child_process.spawn("shred", ["-u", file]);
-    return new Promise((resolve, reject) => {
-        proc.on("close", (code) => {
-            if (code === 0) {
-                resolve();
-            } else {
-                reject("shred did not finish successfully");
-            }
-        });
-    });
-}
-
-async function shredRecursive(path: string): Promise<void> {
-    let stat;
-    try {
-        stat = await fs_promises.stat(path);
-    } catch {
-        // does not exist
-        return;
-    }
-    if (stat.isDirectory()) {
-        await Promise.all(
-            (await fs_promises.readdir(path)).map(
-                filename => shredRecursive(node_path.join(path, filename))
-            )
-        );
-        await fs_promises.rmdir(path);
-    } else if (stat.isFile()) {
-        await shredFile(path);
-    } else {
-        throw new Error(`Cannot shred FS item ${path}`);
-    }
-}
-
-class KeyInfo {
-    rawdata: Uint8Array<ArrayBuffer>;
-    baseKey: CryptoKey | null = null;
-
-    constructor(keytext: string) {
-        this.rawdata = new TextEncoder().encode(keytext);
-    }
-
-    async getBaseKey(): Promise<CryptoKey> {
-        if (this.baseKey === null) {
-            this.baseKey = await crypto.subtle.importKey(
-                "raw", this.rawdata, {name: "PBKDF2"},
-                false, ["deriveBits", "deriveKey"]
-            );
-        }
-        return this.baseKey;
-    }
-
-    async forEncryption(salt: Uint8Array<ArrayBuffer> | null=null): Promise<SaltKey> {
-        // https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/deriveKey#pbkdf2_derive_aes_key_from_password
-        if (salt === null) {
-            salt = crypto.getRandomValues(new Uint8Array(16));
-        }
-        let derivedKey = await crypto.subtle.deriveKey(
-            {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
-            await this.getBaseKey(), {name: "AES-GCM", length: 256},
-            false, ["encrypt", "decrypt"]
-        );
-        return {key: derivedKey, salt};
-    }
-
-    async forHMAC(): Promise<CryptoKey> {
-        let salt = new TextEncoder().encode("constantsalt");
-        return crypto.subtle.deriveKey(
-            {name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256"},
-            await this.getBaseKey(), {name: "HMAC", hash: "SHA-256"},
-            false, ["sign", "verify"]
-        );
-    }
-}
-
-class Keyring {
-    keytexts: Map<string, KeyInfo> = new Map();
-
-    constructor(keys: {[keyName: string]: string}) {
-        for (let [name, keytext] of Object.entries(keys)) {
-            this.keytexts.set(name, new KeyInfo(keytext));
-        }
-    }
-
-    get(name: string): KeyInfo | undefined {
-        return this.keytexts.get(name);
-    }
-}
-
-async function encryptBytes(cleartext: Uint8Array, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
-    let saltkey = await keyinfo.forEncryption();
-    let iv = crypto.getRandomValues(new Uint8Array(16));
-    let cyphertext = await crypto.subtle.encrypt(
-        {name: "AES-GCM", iv}, saltkey.key, Buffer.from(cleartext)
-    );
-    let fulldata = Buffer.concat([saltkey.salt, iv, Buffer.from(cyphertext)]);
-    return new Uint8Array(fulldata);
-}
-
-async function decryptBytes(fulldata: Uint8Array<ArrayBuffer>, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
-    if (fulldata.length < 32) {
-        throw new Error("Data not long enough")
-    }
-    let salt = fulldata.subarray(0, 16);
-    let iv = fulldata.subarray(16, 32);
-    let cyphertext = fulldata.subarray(32);
-    let saltkey = await keyinfo.forEncryption(salt);
-    return new Uint8Array(await crypto.subtle.decrypt(
-        {name: "AES-GCM", iv}, saltkey.key, cyphertext
-    ));
-}
-
-// function toHex(arr: Uint8Array): string {
-//     return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
-// }
-
-// function fromHex(str: string): number[] | null {
-//     if (str.length % 2 === 1) {
-//         return null;
-//     }
-//     let arr = [];
-//     for (let i = 0; i < str.length; i += 2) {
-//         let hexByte = str.slice(i, i + 2);
-//         try {
-//             arr.push(parseInt(hexByte, 16));
-//         } catch {
-//             return null;
-//         }
-//     }
-//     return arr;
-// }
-
-function toBase64(arr: Uint8Array): string {
-    return btoa(Array.from(arr, b => String.fromCodePoint(b)).join(""))
-        .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-
-function fromBase64(str: string): Uint8Array | null {
-    try {
-        while (str.length % 4 !== 0) str += "=";
-        str = str.replaceAll("-", "+").replaceAll("_", "/")
-        return Uint8Array.from(atob(str), b => b.codePointAt(0)!);
-    } catch {
-        return null;
-    }
-}
-
-function randomString(bytes: number): string {
-    let arr = new Uint8Array(bytes);
-    crypto.getRandomValues(arr);
-    return toBase64(arr);
-}
-
-type MData = {[key: string]: MData} | MData[] | string | number | boolean | null | Uint8Array; 
-type MPath = (string | number)[];
-
-function isPathEncompassed(a: MPath, b: MPath) {
-    return a.length >= b.length && b.every((val, i) => val === a[i]);
-}
-
-function commonPath(a: MPath, b: MPath): MPath {
-    let common: MPath = [];
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-        if (a[i] === b[i]) {
-            common.push(a[i]);
-        } else {
-            break;
-        }
-    }
-    return common;
-}
-
-function dataPathFromFSPath(base: string, path: string): MPath {
-    let relPath = node_path.relative(node_path.dirname(base), path);
-    if (relPath.startsWith("..") || relPath === "") return [];
-    return relPath
-        .split(node_path.sep)
-        .filter(part => part !== ".")
-        .flatMap(part => ["contents", part]);
-}
-
-function mergeUint8Arrays(arrays: ArrayLike<number>[]): Uint8Array<ArrayBuffer> {
-    let totalLen = arrays.map(array => array.length).reduce((a, b) => a + b, 0);
-    let result = new Uint8Array(totalLen);
-    let offset = 0;
-    for (let array of arrays) {
-        result.set(array, offset);
-        offset += array.length;
-    }
-    return result;
-}
-
-function numberTo4Bytes(num: number): Uint8Array<ArrayBuffer> {
-    let result = new Uint8Array(4);
-    new DataView(result.buffer, 0, 4).setUint32(0, num);
-    return result;
-}
-
-function numberFrom4Bytes(bytes: Uint8Array): number {
-    return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
-}
-
-function serializeMData(data: MData): Uint8Array<ArrayBuffer> {
-    let buffers: Uint8Array[] = [];
-    let str = JSON.stringify(data, (key, value) => {
-        if (value instanceof Uint8Array) {
-            buffers.push(value);
-            return {_buffer: buffers.length - 1};
-        }
-        return value;
-    });
-    let strBytes = new TextEncoder().encode(str);
-    let arrays: Uint8Array[] = [numberTo4Bytes(strBytes.length), strBytes];
-    for (let buffer of buffers) {
-        arrays.push(numberTo4Bytes(buffer.length));
-        arrays.push(buffer);
-    }
-    return mergeUint8Arrays(arrays);
-}
-
-function deserializeToMData(serialized: Uint8Array): MData {
-    let rest = serialized;
-    let buffers: Uint8Array[] = [];
-    while (rest.length > 0) {
-        let bufferLen = numberFrom4Bytes(rest);
-        let buffer = rest.subarray(4, 4 + bufferLen);
-        buffers.push(buffer)
-        rest = rest.subarray(4 + bufferLen);
-    }
-    let str = new TextDecoder().decode(buffers.shift());
-    return JSON.parse(str, (key, value) => {
-        if (typeof value == "object" && value != null) {
-            if (value._buffer !== undefined) {
-                return buffers[value._buffer];
-            }
-        }
-        return value;
-    });
-}
-
-enum SourceStatus {
+export enum SourceStatus {
     UNINIT = "uninit",
     INIT = "init"
 }
 
-interface DataBacking {
+export interface DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null;
     getStatus(): Promise<SourceStatus>;
     loadData(path: MPath): Promise<MData>;
@@ -348,7 +21,7 @@ interface DataBacking {
     end?(): Promise<void>;
 }
 
-class MemoryDataBacking implements DataBacking {
+export class MemoryDataBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     data: MData | undefined;
@@ -370,7 +43,7 @@ class MemoryDataBacking implements DataBacking {
     }
 }
 
-class FileSystemBacking implements DataBacking {
+export class FileSystemBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     basePath: string;
@@ -488,7 +161,7 @@ class FileSystemBacking implements DataBacking {
     }
 }
 
-class ResponseStatusError {
+export class ResponseStatusError {
     response: GenericResponse;
 
     constructor(response: GenericResponse) {
@@ -496,7 +169,7 @@ class ResponseStatusError {
     }
 }
 
-abstract class ClientBacking implements DataBacking {
+export abstract class ClientBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     abstract options: {
@@ -706,326 +379,30 @@ abstract class ClientBacking implements DataBacking {
     }
 }
 
-class HTTPClientBacking extends ClientBacking implements DataBacking {
-    baseURL: string;
-
-    options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
-        repeatServerAuth: boolean,
-        maxRetires: number,
-        counterVerification: boolean,
-        refreshFraction: number,
-        updateIntervalTime: number | undefined,
-    };
-
-    refreshTime: number | undefined;
-    refreshTimeout: ReturnType<typeof setTimeout> | undefined;
-
-    constructor(baseURL: string, options: {
-        authKey?: KeyInfo | undefined,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        repeatServerAuth?: boolean,
-        maxRetires?: number,
-        counterVerification?: boolean,
-        refreshFraction?: number,
-        updateIntervalTime?: number | undefined,
-    }={}) {
-        super();
-        this.baseURL = baseURL;
-        this.options = Object.assign({}, {
-            authKey: undefined,
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
-            repeatServerAuth: false,
-            maxRetires: 1,
-            counterVerification: false,
-            refreshFraction: 0.75,
-            updateIntervalTime: undefined
-        }, options);
-    }
-
-    resetRefreshTimeout() {
-        clearTimeout(this.refreshTimeout);
-        if (this.uid === null) return;
-        if (this.refreshTime === undefined || this.refreshTime < 0) return;
-        let time = this.refreshTime * this.options.refreshFraction;
-        this.refreshTimeout = setTimeout(this.sendNoop.bind(this), time);
-    }
-
-    handleRegistrationData(data: any) {
-        super.handleRegistrationData(data);
-        this.refreshTime = data.refreshTime;
-        this.resetRefreshTimeout();
-    }
-
-    async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
-        this.resetRefreshTimeout();
-        let fullURL = (this.baseURL + request.action + "?"
-            + new URLSearchParams(request.params).toString());
-        let response = await fetch(fullURL, {
-            method: request.method, body: request.body.length > 0 ? request.body : null
-        });
-        let isText = response.headers.get("Content-Type")?.startsWith("text/");
-        let genericResponse = {
-            status: response.status,
-            body: isText ? await response.text() : await response.bytes()
-        };
-        return genericResponse;
-    }
-
-    async _updateFetcher(): Promise<void> {
-        let response = await this.sendRequestWrapped({
-            action: "/updates",
-            method: "POST",
-            params: {},
-            body: new Uint8Array(),
-        });
-        let events: MEvent[] = JSON.parse(response.body as string);
-        for (let event of events) {
-            if (event.type === "update" && this.updateCallback !== null) {
-                await this.updateCallback(event.path);
-            }
-        }
-    }
-
-    async start(): Promise<void> {
-        await super.start();
-        if (this.options.updateIntervalTime !== undefined) {
-            setInterval(this._updateFetcher.bind(this),
-                this.options.updateIntervalTime);
-        }
-    }
-
-    async end(): Promise<void> {
-        if (this.uid !== null) {
-            await this.sendRequestWrapped({
-                action: "/deregister",
-                method: "POST",
-                params: {},
-                body: new Uint8Array()
-            });
-        }
-    }
-}
-
-interface WSRequest {
-    request: GenericRequest,
-    mid: string
-}
-
-interface InProgressWSRequest {
-    wsRequest: WSRequest,
-    resolve: (response: GenericResponse) => void,
-    reject: (reason?: string) => void,
-}
-
-interface WSResponse {
-    response: GenericResponse,
-    mid: string
-}
-
-interface WSEventMessage {
-    event: MEvent | null,
-    encryptedEvent: Uint8Array | null,
-    mid: null,
-    eid?: string,
-    challenge?: string,
-    signature?: Uint8Array,
-}
-
-type WSServerMessage = WSResponse | WSEventMessage;
-
-class WSClientBacking extends ClientBacking implements DataBacking {
-    url: string;
-
-    options: {
-        authKey: KeyInfo,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
-        repeatServerAuth: boolean,
-        maxRetires: number,
-        counterVerification: boolean,
-        processUpdates: boolean,
-    };
-
-    ws: WebSocket | null = null;
-    openPromise: Promise<void> | null = null;
-
-    issuedChallenges: Set<string> = new Set();
-    seenEIDs: Set<string> = new Set();
-
-    inProgress: Map<string, InProgressWSRequest> = new Map();
-
-    constructor(url: string, options: {
-        authKey: KeyInfo,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        repeatServerAuth?: boolean,
-        maxRetires?: number,
-        counterVerification?: boolean,
-        processUpdates?: boolean,
-    }) {
-        super();
-        this.url = url;
-        this.options = Object.assign({}, {
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
-            repeatServerAuth: false,
-            maxRetires: 1,
-            counterVerification: false,
-            processUpdates: false,
-        }, options);
-    }
-
-    makeRegistrationRequest(): GenericRequest {
-        let request = super.makeRegistrationRequest();
-        if (request.params.challenge) {
-            this.issuedChallenges.add(request.params.challenge);
-        }
-        if (this.options.tunnelingKey !== undefined) {
-            request.params.eventTunnel = "true";
-        }
-        return request;
-    }
-
-    handleResponse(msg: WSResponse) {
-        let request = this.inProgress.get(msg.mid);
-        if (request === undefined) {
-            throw new Error("Recieved invalid message id in response");
-        }
-        this.inProgress.delete(msg.mid);
-        request.resolve(msg.response);
-    }
-
-    voidWebSocket() {
-        this.openPromise = null;
-        this.ws = null;
-        this.voidRegistration();
-        for (let request of this.inProgress.values()) {
-            request.reject("Websocket voided before request completion");
-        }
-        this.inProgress.clear();
-    }
-
-    async handleEventMessage(msg: WSEventMessage): Promise<void> {
-        let {event, encryptedEvent, eid, challenge, signature} = msg;
-
-        if (event === null) {
-            if (encryptedEvent === null) {
-                throw new Error("Server provided no event in message");
-            }
-            if (this.options.tunnelingKey === undefined) {
-                throw new Error("Cannot decrypted event without key");
-            }
-            event = await decryptData(
-                encryptedEvent, this.options.tunnelingKey
-            ) as unknown as MEvent;
-            // store the decrypted event for byteSignatureOfWSEventMsg
-            msg.event = event;
-        }
-
-        if (this.options.repeatServerAuth) {
-            if (!eid || !challenge || !signature) {
-                throw new Error("Server did not provide required server auth for event message");
-            }
-            if (!this.issuedChallenges.has(challenge)) {
-                throw new Error("Event message cannot use challenge not issued");
-            }
-            if (this.seenEIDs.has(eid)) {
-                throw new Error("Event message with repeat event id is illegal");
-            }
-            this.seenEIDs.add(eid);
-            let success = await crypto.subtle.verify(
-                "HMAC", await this.options.serverAuthKey!.forHMAC(),
-                new Uint8Array(signature).buffer,
-                byteSignatureOfWSEventMsg(msg)
-            );
-            if (!success) {
-                throw new Error("Event message has invalid signature");
-            }
-        }
-
-        if (event.type === "update" && this.options.processUpdates
-            && this.updateCallback !== null) {
-            this.updateCallback(event.path);
-        }
-    }
-
-    ensureOpen(): Promise<void> {
-        if (this.openPromise !== null) {
-            return this.openPromise;
-        }
-
-        let {resolve, reject, promise} = Promise.withResolvers<void>();
-        this.openPromise = promise;
-
-        this.ws = new WebSocket(this.url);
-        this.ws.binaryType = "arraybuffer";
-
-        this.ws.addEventListener("message", e => {
-            let data = new Uint8Array(e.data);
-            let msg = deserializeToMData(data) as unknown as WSServerMessage;
-            if (msg.mid === null) {
-                this.handleEventMessage(msg);
-            } else {
-                this.handleResponse(msg);
-            }
-        });
-
-        this.ws.addEventListener("open", () => resolve());
-        this.ws.addEventListener("error", () => reject("Websocket error"));
-        this.ws.addEventListener("close", () => {
-            this.voidWebSocket();
-        });
-
-        return promise;
-    }
-
-    async sendRequestDirect(request: GenericRequest): Promise<GenericResponse> {
-        while (this.ws === null) await this.ensureOpen();
-        let {promise, resolve, reject} = Promise.withResolvers<GenericResponse>();
-        let mid = ("mid" in request.params) ? request.params.mid : randomString(16)+"!";
-        let wsRequest: WSRequest = {request, mid};
-        this.ws.send(serializeMData(wsRequest as unknown as MData));
-        this.inProgress.set(mid, {wsRequest, resolve, reject});
-        return promise;
-    }
-
-    async end(): Promise<void> {
-        if (this.uid !== null) {
-            this.ws?.close();
-            this.voidWebSocket();
-        }
-    }
-}
-
-enum EventAction {
+export enum EventAction {
     CHILD_FIRST,
     CHILD_AFTER,
     HALT
 }
 
-interface EventPolicy {
+export interface EventPolicy {
     [eventType: string]: EventAction
 }
 
-interface StartMEvent {type: "start"};
-interface InitMEvent {type: "init"};
-interface UpdateMEvent {type: "update", path: MPath};
-interface PreEndMEvent {type: "preEnd"};
-interface EndMEvent {type: "end"};
-type MEvent = StartMEvent | InitMEvent | UpdateMEvent | PreEndMEvent | EndMEvent;
+export interface StartMEvent {type: "start"};
+export interface InitMEvent {type: "init"};
+export interface UpdateMEvent {type: "update", path: MPath};
+export interface PreEndMEvent {type: "preEnd"};
+export interface EndMEvent {type: "end"};
+export type MEvent = StartMEvent | InitMEvent | UpdateMEvent | PreEndMEvent | EndMEvent;
 
-async function sendEvent(from: DataSource, event: MEvent) {
+export async function sendEvent(from: DataSource, event: MEvent) {
     for (let user of from.subscribers) {
         await user.events.recieve(event);
     }
 }
 
-class EventReciever {
+export class EventReciever {
     user: DataUser;
     proxy: DataProxy | null = null;
     policy: EventPolicy;
@@ -1060,7 +437,7 @@ class EventReciever {
     }
 }
 
-interface DataSource {
+export interface DataSource {
     subscribers: DataUser[];
     getStatus(): Promise<SourceStatus>;
     initialize(data: MData): Promise<void>;
@@ -1068,7 +445,7 @@ interface DataSource {
     setData(path: MPath, value: MData): Promise<void>;
 }
 
-interface DataUser {
+export interface DataUser {
     upstream: DataSource;
     events: EventReciever;
     start?(): Promise<boolean>;
@@ -1078,35 +455,9 @@ interface DataUser {
     update?(event: UpdateMEvent): Promise<boolean>;
 }
 
-type DataProxy = DataSource & DataUser;
+export type DataProxy = DataSource & DataUser;
 
-function getDataWithPath(data: MData, path: MPath): MData {
-    for (let component of path) {
-        // @ts-ignore
-        data = data[component];
-    }
-    return data;
-}
-
-function alterDataWithPath(data: MData, path: MPath, value: MData): MData {
-    if (path.length === 0) return value;
-    let base = getDataWithPath(data, path.slice(0, -1));
-    // @ts-ignore
-    base[path.at(-1)] = value;
-    return data;
-}
-
-function encryptData(data: MData, keyinfo: KeyInfo): Promise<Uint8Array<ArrayBuffer>> {
-    let serialized = serializeMData(data);
-    return encryptBytes(serialized, keyinfo);
-}
-
-async function decryptData(data: Uint8Array, keyinfo: KeyInfo): Promise<MData> {
-    let decrypted = await decryptBytes(new Uint8Array(data), keyinfo);
-    return deserializeToMData(decrypted);
-}
-
-abstract class WrapperProxy implements DataProxy {
+export abstract class WrapperProxy implements DataProxy {
     upstream: DataSource;
     events: EventReciever;
     subscribers: DataUser[] = [];
@@ -1156,7 +507,7 @@ abstract class WrapperProxy implements DataProxy {
     }
 }
 
-class EncryptionProxy extends WrapperProxy implements DataProxy {
+export class EncryptionProxy extends WrapperProxy implements DataProxy {
     keyinfo: KeyInfo;
 
     constructor(upstream: DataSource, keyinfo: KeyInfo) {
@@ -1173,7 +524,7 @@ class EncryptionProxy extends WrapperProxy implements DataProxy {
     }
 }
 
-class DecryptionProxy extends WrapperProxy implements DataProxy {
+export class DecryptionProxy extends WrapperProxy implements DataProxy {
     keyinfo: KeyInfo;
 
     constructor(upstream: DataSource, keyinfo: KeyInfo) {
@@ -1190,7 +541,7 @@ class DecryptionProxy extends WrapperProxy implements DataProxy {
     }
 }
 
-class CacheProxy implements DataProxy {
+export class CacheProxy implements DataProxy {
     upstream: DataSource;
     events: EventReciever;
     subscribers: DataUser[] = [];
@@ -1259,7 +610,7 @@ class CacheProxy implements DataProxy {
     }
 }
 
-class DebouncerProxy implements DataProxy {
+export class DebouncerProxy implements DataProxy {
     upstream: DataSource;
     events: EventReciever;
     subscribers: DataUser[] = [];
@@ -1310,7 +661,7 @@ class DebouncerProxy implements DataProxy {
     }
 }
 
-class ToSingleFileProxy extends WrapperProxy implements DataProxy {
+export class ToSingleFileProxy extends WrapperProxy implements DataProxy {
     constructor(upstream: DataSource) {
         super(upstream);
     }
@@ -1330,7 +681,7 @@ class ToSingleFileProxy extends WrapperProxy implements DataProxy {
     }
 }
 
-class BackingSynchronizer implements DataUser {
+export class BackingSynchronizer implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
@@ -1411,21 +762,21 @@ class BackingSynchronizer implements DataUser {
     }
 }
 
-interface GenericRequest {
+export interface GenericRequest {
     action: string,
     method: string,
     params: {[paramName: string]: string},
     body: Uint8Array<ArrayBuffer>
 }
 
-interface GenericResponse {
+export interface GenericResponse {
     status: number,
     body: Uint8Array<ArrayBuffer> | string
 }
 
 // converts a GenericRequest to a unique Uint8Array
 // not for serialization, but instead as the data for HMAC
-function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer> {
+export function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer> {
     let params = Object.keys(request.params)
         .filter(key => key !== "signature")
         .toSorted()
@@ -1435,21 +786,17 @@ function byteSignatureOfRequest(request: GenericRequest): Uint8Array<ArrayBuffer
     });
 }
 
-function byteSignatureOfRegistration(data: any, challenge: string): Uint8Array<ArrayBuffer> {
+export function byteSignatureOfRegistration(data: any, challenge: string): Uint8Array<ArrayBuffer> {
     data = {...data};
     delete data.signature;
     return serializeMData({data, challenge});
 }
 
-function byteSignatureOfResponse(response: GenericResponse, mid: string): Uint8Array<ArrayBuffer> {
+export function byteSignatureOfResponse(response: GenericResponse, mid: string): Uint8Array<ArrayBuffer> {
     return serializeMData({...response, mid});
 }
 
-function byteSignatureOfWSEventMsg(msg: WSEventMessage): Uint8Array<ArrayBuffer> {
-    return serializeMData([msg.event, msg.eid, msg.challenge] as MData);
-}
-
-abstract class UserRecord {
+export abstract class UserRecord {
     uid: string;
 
     wantsServerAuth: boolean;
@@ -1476,54 +823,7 @@ abstract class UserRecord {
     close() {}
 }
 
-class HTTPUserRecord extends UserRecord {
-    refreshTime: number;
-    deregisterFn: (user: HTTPUserRecord) => void;
-    deregisterTimeout: ReturnType<typeof setTimeout> | undefined;
-
-    events: MEvent[] = [];
-
-    constructor(
-        uid: string, request: GenericRequest, refreshTime: number,
-        deregisterFn: (user: HTTPUserRecord) => void
-    ) {
-        super(uid, request);
-        this.refreshTime = refreshTime;
-        this.deregisterFn = deregisterFn;
-        this.refreshTimeout();
-    }
-
-    refreshTimeout() {
-        if (this.refreshTime < 0) return;
-        clearTimeout(this.deregisterTimeout);
-        this.deregisterTimeout = setTimeout(() => this.deregisterFn(this), this.refreshTime);
-    }
-
-    registrationData(): object {
-        return {refreshTime: this.refreshTime};
-    }
-
-    onRequest(request: GenericRequest) {
-        super.onRequest(request);
-        this.refreshTimeout();
-    }
-
-    recordEvent(event: MEvent) {
-        this.events.push(event);
-    }
-
-    takeUpdates(): any {
-        let result = this.events;
-        this.events = [];
-        return result;
-    }
-
-    close() {
-        clearTimeout(this.deregisterTimeout);
-    }
-}
-
-abstract class ServerSynchronizer<TUser extends UserRecord> implements DataUser {
+export abstract class ServerSynchronizer<TUser extends UserRecord> implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
@@ -1706,277 +1006,7 @@ abstract class ServerSynchronizer<TUser extends UserRecord> implements DataUser 
     }
 }
 
-class HTTPServerSynchronizer extends ServerSynchronizer<HTTPUserRecord> implements DataUser {
-    server: http.Server;
-    options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
-        logMessages: boolean,
-        refreshTime: number,
-        port: number,
-    };
-
-    users: Map<string, HTTPUserRecord> = new Map();
-
-    constructor(upstream: DataSource, options: {
-        authKey?: KeyInfo | undefined,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        keyinfo?: KeyInfo | undefined,
-        logMessages?: boolean,
-        refreshTime?: number,
-        port?: number,
-    }={}) {
-        super(upstream);
-        this.server = http.createServer(this._serveFn.bind(this));
-        this.options = Object.assign({}, {
-            authKey: undefined,
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
-            logMessages: true,
-            refreshTime: 1000 * 60,
-            port: 1912,
-        }, options);
-    }
-
-    makeUser(uid: string, request: GenericRequest): HTTPUserRecord {
-        return new HTTPUserRecord(
-            uid, request, this.options.refreshTime,
-            this.removeUser.bind(this)
-        );
-    }
-
-    async handleRequestPastAuth(request: GenericRequest, user: HTTPUserRecord | undefined): Promise<GenericResponse> {
-        if (user !== undefined && request.action === "/updates") {
-            return {
-                status: 200,
-                body: JSON.stringify(user.takeUpdates())
-            };
-        }
-        return super.handleRequestPastAuth(request, user);
-    }
-
-    async _serveFn(req: http.IncomingMessage, res: http.ServerResponse) {
-        let url = new URL(`http://localhost${req.url!}`);
-        let request = {
-            action: url.pathname,
-            method: req.method!,
-            params: Object.fromEntries(url.searchParams),
-            body: await this._getRequestBody(req)
-        };
-        let response = await this.handleRequest(request);
-        this._produceResponse(res, response.status, response.body);
-    }
-
-    _produceResponse(res: http.ServerResponse, code: number, msg: string | Uint8Array) {
-        res.writeHead(code, {
-            "content-type": msg instanceof Uint8Array ? "application/octet-stream" : "text/plain"
-        });
-        res.end(msg);
-    }
-
-    _getRequestBody(req: http.IncomingMessage): Promise<Uint8Array<ArrayBuffer>> {
-        return new Promise((resolve, reject) => {
-            let parts: ArrayLike<number>[] = [];
-            req.on("data", data => {
-                parts.push(data);
-            });
-            req.on("end", () => {
-                resolve(mergeUint8Arrays(parts));
-            });
-            req.on("error", error => {
-                reject(error);
-            });
-        });
-    }
-
-    async start(): Promise<boolean> {
-        this.server.listen(this.options.port);
-        if (this.options.logMessages) {
-            console.log(`Server listening on port ${this.options.port}...`);
-        }
-        return true;
-    }
-
-    async update(event: UpdateMEvent): Promise<boolean> {
-        for (let user of this.users.values()) {
-            user.recordEvent(event);
-        }
-        return true;
-    }
-
-    async end(): Promise<boolean> {
-        this.server.close();
-        return true;
-    }
-}
-
-class WSUserRecord extends UserRecord {
-    wantsEventTunnel: boolean;
-    challenge: string | undefined;
-
-    constructor(uid: string, request: GenericRequest) {
-        super(uid, request);
-        this.wantsEventTunnel = request.params.eventTunnel === "true";
-        this.challenge = request.params.challenge;
-    }
-}
-
-interface ServerWSConn {
-    ws: WebSocket,
-    userList: WSUserRecord[]
-}
-
-class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> implements DataUser {
-    server: WebSocketServer | undefined;
-
-    conns: Set<ServerWSConn> = new Set();
-
-    options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
-        logMessages: boolean,
-        port: number,
-    };
-
-    users: Map<string, WSUserRecord> = new Map();
-
-    constructor(upstream: DataSource, options: {
-        authKey?: KeyInfo | undefined,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        keyinfo?: KeyInfo | undefined,
-        logMessages?: boolean,
-        port?: number,
-    }={}) {
-        super(upstream);
-        this.options = Object.assign({}, {
-            authKey: undefined,
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
-            logMessages: true,
-            port: 1913,
-        }, options);
-    }
-
-    makeUser(uid: string, request: GenericRequest): WSUserRecord {
-        throw new Error("Cannot makeUser on non-proxied WSServerSynchronizer");
-    }
-
-    withUserList(userList: WSUserRecord[]): WSServerSynchronizer {
-        let makeUserWrapped = (uid: string, request: GenericRequest) => {
-            let user = new WSUserRecord(uid, request);
-            userList.push(user);
-            return user;
-        }
-        return new Proxy(this, {
-            get(target, prop, reciever) {
-                if (prop === "makeUser") {
-                    return makeUserWrapped;
-                }
-                return Reflect.get(target, prop, reciever);
-            }
-        });
-    }
-
-    handleConnection(ws: WebSocket) {
-        if (this.options.logMessages) {
-            console.log("New incoming connection...");
-        }
-
-        ws.binaryType = "arraybuffer";
-
-        let userList: WSUserRecord[] = [];
-        let handleRequest = this.handleRequest.bind(this.withUserList(userList));
-
-        let conn = {
-            ws, userList
-        };
-        this.conns.add(conn);
-
-        ws.addEventListener("message", async e => {
-            let data = new Uint8Array(e.data);
-            let request = deserializeToMData(data) as unknown as WSRequest;
-            let response = await handleRequest(request.request);
-            let wsResponse: WSResponse = {mid: request.mid, response};
-            ws.send(serializeMData(wsResponse as unknown as MData));
-        });
-
-        ws.addEventListener("close", () => {
-            for (let user of userList) {
-                this.removeUser(user);
-            }
-
-            this.conns.delete(conn);
-        });
-    }
-
-    async start(): Promise<boolean> {
-        this.server = new WebSocketServer({port: this.options.port});
-        this.server.on("connection", this.handleConnection.bind(this));
-        if (this.options.logMessages) {
-            console.log(`Server listening on port ${this.options.port}...`);
-        }
-        return true;
-    }
-
-    async sendEventMsg(conn: ServerWSConn, event: UpdateMEvent): Promise<void> {
-        if (this.options.authKey !== undefined && conn.userList.length === 0) {
-            // do not provide updates to unauthenticated connections if
-            // auth is enabled
-            return;
-        }
-
-        if (this.options.logMessages) {
-            console.log(`Sending ${event.type} event message`);
-        }
-
-        let msg: WSEventMessage = {event, encryptedEvent: null, mid: null};
-
-        if (conn.userList.some(user => user.wantsServerAuth)) {
-            if (this.options.serverAuthKey === undefined) {
-                console.log("Cannot provide server auth without key");
-                return;
-            }
-            msg.eid = randomString(16);
-            msg.challenge = conn.userList[0].challenge;
-            let signature = await crypto.subtle.sign(
-                "HMAC", await this.options.serverAuthKey.forHMAC(),
-                byteSignatureOfWSEventMsg(msg)
-            );
-            msg.signature = new Uint8Array(signature);
-        }
-
-        if (conn.userList.some(user => user.wantsEventTunnel)) {
-            if (this.options.tunnelingKey === undefined) {
-                console.log("Cannot provide tunneling without key");
-                return;
-            }
-            msg.encryptedEvent = await encryptData(
-                event as unknown as MData, this.options.tunnelingKey
-            );
-            msg.event = null;
-        }
-
-        conn.ws.send(serializeMData(msg as unknown as MData));
-    }
-
-    async update(event: UpdateMEvent): Promise<boolean> {
-        for (let conn of this.conns) {
-            this.sendEventMsg(conn, event);
-        }
-        return true;
-    }
-
-    async end(): Promise<boolean> {
-        this.server!.close();
-        return true;
-    }
-}
-
-class DefaultInitializer implements DataUser {
+export class DefaultInitializer implements DataUser {
     upstream: DataSource;
     events: EventReciever;
 
@@ -1996,7 +1026,7 @@ class DefaultInitializer implements DataUser {
     }
 }
 
-class DataRoot implements DataSource {
+export class DataRoot implements DataSource {
     subscribers: DataUser[] = [];
 
     backing: DataBacking;
@@ -2055,7 +1085,7 @@ class DataRoot implements DataSource {
     }
 }
 
-async function runCLI(root: DataRoot): Promise<void> {
+export async function runCLI(root: DataRoot): Promise<void> {
     let rl = readlinePromises.createInterface({input: stdin, output: stdout});
 
     await root.start();
@@ -2068,64 +1098,3 @@ async function runCLI(root: DataRoot): Promise<void> {
 
     process.exit();
 }
-
-export {
-    DirItem,
-    FileItem,
-    FSItem,
-    loadFSItem,
-    saveFSItem,
-    shredFile,
-    shredRecursive,
-    KeyInfo,
-    Keyring,
-    encryptBytes,
-    decryptBytes,
-    randomString,
-    MData,
-    MPath,
-    isPathEncompassed,
-    commonPath,
-    dataPathFromFSPath,
-    mergeUint8Arrays,
-    numberTo4Bytes,
-    numberFrom4Bytes,
-    serializeMData as serializeStoredData,
-    deserializeToMData as deserializeToStoredData,
-    SourceStatus,
-    DataBacking,
-    MemoryDataBacking,
-    FileSystemBacking,
-    HTTPClientBacking,
-    WSClientBacking,
-    EventAction,
-    EventPolicy,
-    StartMEvent,
-    InitMEvent,
-    UpdateMEvent,
-    PreEndMEvent,
-    EndMEvent,
-    MEvent,
-    sendEvent,
-    EventReciever,
-    DataSource,
-    DataUser,
-    DataProxy,
-    getDataWithPath,
-    alterDataWithPath,
-    encryptData,
-    decryptData,
-    WrapperProxy,
-    EncryptionProxy,
-    DecryptionProxy,
-    CacheProxy,
-    DebouncerProxy,
-    ToSingleFileProxy,
-    ServerSynchronizer,
-    HTTPServerSynchronizer,
-    WSServerSynchronizer,
-    BackingSynchronizer,
-    DefaultInitializer,
-    DataRoot,
-    runCLI
-};
