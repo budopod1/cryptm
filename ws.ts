@@ -1,16 +1,17 @@
 import { WebSocketServer } from "ws";
 
 import { ClientBacking, DataBacking, DataSource, DataUser, GenericRequest, GenericResponse, MEvent, ServerSynchronizer, UpdateMEvent, UserRecord } from "./cryptm";
-import { decryptData, encryptData, KeyInfo, randomString } from "./crypto";
+import { decryptData, encryptData, KeyInfo, Keyset, randomString } from "./crypto";
 import { deserializeToMData, MData, serializeMData } from "./utils";
 
 export class WSUserRecord extends UserRecord {
-    wantsEventTunnel: boolean;
     challenge: string | undefined;
+
+    getsEvents: boolean = false;
+    wantsEventTunnel: boolean = false;
 
     constructor(uid: string, request: GenericRequest) {
         super(uid, request);
-        this.wantsEventTunnel = request.params.eventTunnel === "true";
         this.challenge = request.params.challenge;
     }
 }
@@ -40,14 +41,19 @@ export interface WSEventMessage {
     event: MEvent | null,
     encryptedEvent: Uint8Array | null,
     mid: null,
+    serverAuthKeysname?: string,
     eid?: string,
     challenge?: string,
     signature?: Uint8Array,
+    tunnelKeysname?: string,
 }
 
 export type WSServerMessage = WSResponse | WSEventMessage;
 
 export function byteSignatureOfWSEventMsg(msg: WSEventMessage): Uint8Array<ArrayBuffer> {
+    // no need to authenticate serverAuthKeysname or tunnelKeysname
+    // if either is wrong, the decryption/signature verification
+    // will just fail
     return serializeMData([msg.event, msg.eid, msg.challenge] as MData);
 }
 
@@ -57,9 +63,9 @@ export class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> imple
     conns: Set<ServerWSConn> = new Set();
 
     options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
+        authKeys: Keyset,
+        tunnelingKeys: Keyset,
+        serverAuthKeys: Keyset,
         logMessages: boolean,
         port: number,
     };
@@ -67,18 +73,17 @@ export class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> imple
     users: Map<string, WSUserRecord> = new Map();
 
     constructor(upstream: DataSource, options: {
-        authKey?: KeyInfo | undefined,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        keyinfo?: KeyInfo | undefined,
+        authKeys?: Keyset,
+        tunnelingKeys?: Keyset,
+        serverAuthKeys?: Keyset,
         logMessages?: boolean,
         port?: number,
     }={}) {
         super(upstream);
         this.options = Object.assign({}, {
-            authKey: undefined,
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
+            authKeys: Keyset.EMPTY,
+            tunnelingKeys: Keyset.EMPTY,
+            serverAuthKeys: Keyset.EMPTY,
             logMessages: true,
             port: 1913,
         }, options);
@@ -135,6 +140,15 @@ export class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> imple
             this.conns.delete(conn);
         });
     }
+    
+    async handleRequestPastAuth(request: GenericRequest, user: WSUserRecord | undefined): Promise<GenericResponse> {
+        if (user !== undefined && request.action === "/events") {
+            user.getsEvents = true;
+            user.wantsEventTunnel = request.params.eventTunnel === "true";
+            return {status: 200, body: "Success"};
+        }
+        return super.handleRequestPastAuth(request, user);
+    }
 
     async start(): Promise<boolean> {
         this.server = new WebSocketServer({port: this.options.port});
@@ -146,9 +160,10 @@ export class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> imple
     }
 
     async sendEventMsg(conn: ServerWSConn, event: UpdateMEvent): Promise<void> {
-        if (this.options.authKey !== undefined && conn.userList.length === 0) {
+        let users = conn.userList.filter(user => user.getsEvents);
+        if (this.options.authKeys.any() && users.length === 0) {
             // do not provide updates to unauthenticated connections if
-            // auth is enabled
+            // auth is enabled. users must pass auth to enable getsEvents
             return;
         }
 
@@ -158,27 +173,35 @@ export class WSServerSynchronizer extends ServerSynchronizer<WSUserRecord> imple
 
         let msg: WSEventMessage = {event, encryptedEvent: null, mid: null};
 
-        if (conn.userList.some(user => user.wantsServerAuth)) {
-            if (this.options.serverAuthKey === undefined) {
-                console.log("Cannot provide server auth without key");
+        let serverAuthUser = users.find(user => user.wantsServerAuth);
+        if (serverAuthUser !== undefined) {
+            let serverAuthKeysname = serverAuthUser.keysname;
+            let serverAuthKey = this.options.serverAuthKeys.get(serverAuthKeysname);
+            if (serverAuthKey === undefined) {
+                console.log("User's keyname does not allow server auth");
                 return;
             }
+            msg.serverAuthKeysname = serverAuthKeysname;
             msg.eid = randomString(16);
             msg.challenge = conn.userList[0].challenge;
             let signature = await crypto.subtle.sign(
-                "HMAC", await this.options.serverAuthKey.forHMAC(),
+                "HMAC", await serverAuthKey.forHMAC(),
                 byteSignatureOfWSEventMsg(msg)
             );
             msg.signature = new Uint8Array(signature);
         }
 
-        if (conn.userList.some(user => user.wantsEventTunnel)) {
-            if (this.options.tunnelingKey === undefined) {
-                console.log("Cannot provide tunneling without key");
+        let tunnelUser = users.find(user => user.wantsEventTunnel);
+        if (tunnelUser !== undefined) {
+            let tunnelKeysname = tunnelUser.keysname;
+            let tunnelingKey = this.options.tunnelingKeys.get(tunnelKeysname);
+            if (tunnelingKey === undefined) {
+                console.log("User's keyname does not allow tunneling");
                 return;
             }
+            msg.tunnelKeysname = tunnelKeysname;
             msg.encryptedEvent = await encryptData(
-                event as unknown as MData, this.options.tunnelingKey
+                event as unknown as MData, tunnelingKey
             );
             msg.event = null;
         }
@@ -203,13 +226,14 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
     url: string;
 
     options: {
+        keysname: string | undefined,
         authKey: KeyInfo,
         tunnelingKey: KeyInfo | undefined,
         serverAuthKey: KeyInfo | undefined,
         repeatServerAuth: boolean,
         maxRetires: number,
         counterVerification: boolean,
-        processUpdates: boolean,
+        getsEvents: boolean,
     };
 
     ws: WebSocket | null = null;
@@ -221,23 +245,25 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
     inProgress: Map<string, InProgressWSRequest> = new Map();
 
     constructor(url: string, options: {
+        keysname?: string | undefined,
         authKey: KeyInfo,
         tunnelingKey?: KeyInfo | undefined,
         serverAuthKey?: KeyInfo | undefined,
         repeatServerAuth?: boolean,
         maxRetires?: number,
         counterVerification?: boolean,
-        processUpdates?: boolean,
+        getsEvents?: boolean,
     }) {
         super();
         this.url = url;
         this.options = Object.assign({}, {
+            keysname: undefined,
             tunnelingKey: undefined,
             serverAuthKey: undefined,
             repeatServerAuth: false,
             maxRetires: 1,
             counterVerification: false,
-            processUpdates: false,
+            getsEvents: false,
         }, options);
     }
 
@@ -246,10 +272,23 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
         if (request.params.challenge) {
             this.issuedChallenges.add(request.params.challenge);
         }
-        if (this.options.tunnelingKey !== undefined) {
-            request.params.eventTunnel = "true";
-        }
         return request;
+    }
+
+    async requestEventTransmission(): Promise<void> {
+        let eventTunnel = (this.options.tunnelingKey !== undefined).toString();
+        this.sendRequestWrapped({
+            action: "/events",
+            method: "POST",
+            params: {eventTunnel},
+            body: new Uint8Array()
+        });
+    }
+
+    handleRegistrationData(data: any): void {
+        super.handleRegistrationData(data);
+
+        if (this.options.getsEvents) this.requestEventTransmission();
     }
 
     handleResponse(msg: WSResponse) {
@@ -272,15 +311,26 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
     }
 
     async handleEventMessage(msg: WSEventMessage): Promise<void> {
-        let {event, encryptedEvent, eid, challenge, signature} = msg;
+        if (!this.options.getsEvents) return;
+
+        let {
+            event, encryptedEvent, serverAuthKeysname, eid, challenge,
+            signature, tunnelKeysname
+        } = msg;
 
         if (event === null) {
             if (encryptedEvent === null) {
                 throw new Error("Server provided no event in message");
             }
+
             if (this.options.tunnelingKey === undefined) {
                 throw new Error("Cannot decrypted event without key");
             }
+
+            if (tunnelKeysname !== this.options.keysname) {
+                throw new Error("Server sent incorrect tunnel keysname");
+            }
+
             event = await decryptData(
                 encryptedEvent, this.options.tunnelingKey
             ) as unknown as MEvent;
@@ -292,13 +342,20 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
             if (!eid || !challenge || !signature) {
                 throw new Error("Server did not provide required server auth for event message");
             }
+
             if (!this.issuedChallenges.has(challenge)) {
                 throw new Error("Event message cannot use challenge not issued");
             }
+
             if (this.seenEIDs.has(eid)) {
                 throw new Error("Event message with repeat event id is illegal");
             }
             this.seenEIDs.add(eid);
+
+            if (serverAuthKeysname !== this.options.keysname) {
+                throw new Error("Server sent incorrect server auth keysname");
+            }
+
             let success = await crypto.subtle.verify(
                 "HMAC", await this.options.serverAuthKey!.forHMAC(),
                 new Uint8Array(signature).buffer,
@@ -309,8 +366,7 @@ export class WSClientBacking extends ClientBacking implements DataBacking {
             }
         }
 
-        if (event.type === "update" && this.options.processUpdates
-            && this.updateCallback !== null) {
+        if (event.type === "update" && this.updateCallback !== null) {
             this.updateCallback(event.path);
         }
     }

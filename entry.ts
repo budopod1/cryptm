@@ -11,10 +11,10 @@ import {
     DefaultInitializer,
     runCLI
 } from "./cryptm";
-import { Keyring } from "./crypto";
+import { Keyset } from "./crypto";
 
 async function main() {
-    let keyring = new Keyring({main: argv[2] || "defaulttestkey"});
+    let keyring = new Keyset({main: argv[2] || "defaulttestkey"});
 
     let rootBacking = new FileSystemBacking("testdata", {ephemeral: true, ignoreInitial: true});
     let root = new DataRoot(rootBacking);

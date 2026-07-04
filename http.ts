@@ -1,6 +1,6 @@
 import http from "http";
 import { ClientBacking, DataBacking, DataSource, DataUser, GenericRequest, GenericResponse, MEvent, ServerSynchronizer, UpdateMEvent, UserRecord } from "./cryptm";
-import { KeyInfo } from "./crypto";
+import { KeyInfo, Keyset } from "./crypto";
 import { mergeUint8Arrays } from "./utils";
 
 export class HTTPUserRecord extends UserRecord {
@@ -53,9 +53,9 @@ export class HTTPUserRecord extends UserRecord {
 export class HTTPServerSynchronizer extends ServerSynchronizer<HTTPUserRecord> implements DataUser {
     server: http.Server;
     options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
+        authKeys: Keyset,
+        tunnelingKeys: Keyset,
+        serverAuthKeys: Keyset,
         logMessages: boolean,
         refreshTime: number,
         port: number,
@@ -64,10 +64,9 @@ export class HTTPServerSynchronizer extends ServerSynchronizer<HTTPUserRecord> i
     users: Map<string, HTTPUserRecord> = new Map();
 
     constructor(upstream: DataSource, options: {
-        authKey?: KeyInfo | undefined,
-        tunnelingKey?: KeyInfo | undefined,
-        serverAuthKey?: KeyInfo | undefined,
-        keyinfo?: KeyInfo | undefined,
+        authKeys?: Keyset,
+        tunnelingKeys?: Keyset,
+        serverAuthKeys?: Keyset,
         logMessages?: boolean,
         refreshTime?: number,
         port?: number,
@@ -75,9 +74,9 @@ export class HTTPServerSynchronizer extends ServerSynchronizer<HTTPUserRecord> i
         super(upstream);
         this.server = http.createServer(this._serveFn.bind(this));
         this.options = Object.assign({}, {
-            authKey: undefined,
-            tunnelingKey: undefined,
-            serverAuthKey: undefined,
+            authKeys: Keyset.EMPTY,
+            tunnelingKeys: Keyset.EMPTY,
+            serverAuthKeys: Keyset.EMPTY,
             logMessages: true,
             refreshTime: 1000 * 60,
             port: 1912,
@@ -160,6 +159,7 @@ export class HTTPClientBacking extends ClientBacking implements DataBacking {
     baseURL: string;
 
     options: {
+        keysname: string | undefined,
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
         serverAuthKey: KeyInfo | undefined,
@@ -174,6 +174,7 @@ export class HTTPClientBacking extends ClientBacking implements DataBacking {
     refreshTimeout: ReturnType<typeof setTimeout> | undefined;
 
     constructor(baseURL: string, options: {
+        keysname?: string | undefined,
         authKey?: KeyInfo | undefined,
         tunnelingKey?: KeyInfo | undefined,
         serverAuthKey?: KeyInfo | undefined,
@@ -186,6 +187,7 @@ export class HTTPClientBacking extends ClientBacking implements DataBacking {
         super();
         this.baseURL = baseURL;
         this.options = Object.assign({}, {
+            keysname: undefined,
             authKey: undefined,
             tunnelingKey: undefined,
             serverAuthKey: undefined,

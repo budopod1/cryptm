@@ -7,16 +7,20 @@ import {
     BackingSynchronizer,
 } from "./cryptm";
 import { WSClientBacking } from "./ws";
-import { Keyring } from "./crypto";
+import { Keyset } from "./crypto";
 
 async function main() {
-    let keyring = new Keyring({main: "test1"});
+    let keyring = new Keyset({main: "test1"});
 
     let rootBacking = new FileSystemBacking("clientdata", {ephemeral: true, ignoreInitial: true});
     let root = new DataRoot(rootBacking);
     let clientBacking = new WSClientBacking("http://127.0.0.1:1913", {
-        authKey: keyring.get("main")!, serverAuthKey: keyring.get("main"),
-        repeatServerAuth: true, counterVerification: true,
+        keysname: "public",
+        authKey: keyring.get("main")!, 
+        serverAuthKey: keyring.get("main")!,
+        repeatServerAuth: true,
+        counterVerification: true,
+        getsEvents: true,
     });
     let server = new BackingSynchronizer(root, clientBacking,
         {initializationSource: true});

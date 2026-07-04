@@ -4,17 +4,17 @@ import {
     FileSystemBacking,
     DataRoot,
     runCLI,
-    HTTPServerSynchronizer,
-    Keyring
 } from "./cryptm";
+import { HTTPServerSynchronizer } from "./http";
+import { Keyset } from "./crypto";
 
 async function main() {
-    let keyring = new Keyring({main: "test1"});
+    let keyring = new Keyset({main: "test1"});
 
     let rootBacking = new FileSystemBacking("serverdata");
     let root = new DataRoot(rootBacking);
     let server = new HTTPServerSynchronizer(root, {
-        authKey: keyring.get("main"), serverAuthKey: keyring.get("main")
+        authKeys: keyring, serverAuthKeys: keyring
     });
 
     await runCLI(root);

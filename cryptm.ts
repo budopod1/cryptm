@@ -5,7 +5,7 @@ import * as readlinePromises from "node:readline/promises";
 
 import { alterDataWithPath, commonPath, dataPathFromFSPath, deserializeToMData, fromBase64, getDataWithPath, isPathEncompassed, MData, mergeUint8Arrays, MPath, serializeMData, toBase64 } from "./utils";
 import { FileItem, FSItem, loadFSItem, saveFSItem, shredRecursive } from "./fs";
-import { decryptData, encryptData, KeyInfo, randomString } from "./crypto";
+import { decryptData, encryptData, KeyInfo, Keyset, randomString } from "./crypto";
 
 export enum SourceStatus {
     UNINIT = "uninit",
@@ -173,6 +173,7 @@ export abstract class ClientBacking implements DataBacking {
     updateCallback: ((path: MPath) => Promise<void>) | null = null;
 
     abstract options: {
+        keysname: string | undefined,
         authKey: KeyInfo | undefined,
         tunnelingKey: KeyInfo | undefined,
         serverAuthKey: KeyInfo | undefined,
@@ -194,7 +195,7 @@ export abstract class ClientBacking implements DataBacking {
     }
 
     checkResponseStatus(response: GenericResponse) {
-        if (response.status < 200 && response.status >= 300) {
+        if (response.status < 200 || response.status >= 300) {
             throw new ResponseStatusError(response);
         }
     }
@@ -213,6 +214,9 @@ export abstract class ClientBacking implements DataBacking {
             params: {},
             body: new Uint8Array()
         };
+        if (this.options.keysname !== undefined) {
+            request.params.keysname = this.options.keysname;
+        }
         if (this.options.serverAuthKey !== undefined) {
             request.params.challenge = randomString(16);
         }
@@ -244,6 +248,18 @@ export abstract class ClientBacking implements DataBacking {
             if (!success) {
                 throw new Error("Invalid server signature");
             }
+        }
+
+        if (registrationData.keysname !== undefined
+            && registrationData.keysname !== request.params.keysname) {
+            // this check here is to stop a MitM attack where the attacker
+            // modifies the keysname sent in the request to /register
+            // (this initial request is not authenticated and signed)
+            // the response from the server has serverAuth, so we can be
+            // sure that `registrationData.keysname` actually matches
+            // what the server recieved, thereby allowing the connection
+            // to be aborted, thwarting the attack 
+            throw new Error("Server keysname does not match requested keysname");
         }
 
         this.handleRegistrationData(registrationData);
@@ -799,6 +815,8 @@ export function byteSignatureOfResponse(response: GenericResponse, mid: string):
 export abstract class UserRecord {
     uid: string;
 
+    keysname: string;
+
     wantsServerAuth: boolean;
 
     mids: Set<string> = new Set();
@@ -807,11 +825,12 @@ export abstract class UserRecord {
 
     constructor(uid: string, request: GenericRequest) {
         this.uid = uid;
+        this.keysname = request.params.keysname || "default";
         this.wantsServerAuth = request.params.repeatServerAuth === "true";
     }
 
     registrationData(): object {
-        return {};
+        return {keysname: this.keysname};
     }
 
     onRequest(request: GenericRequest) {
@@ -828,9 +847,9 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
     events: EventReciever;
 
     abstract options: {
-        authKey: KeyInfo | undefined,
-        tunnelingKey: KeyInfo | undefined,
-        serverAuthKey: KeyInfo | undefined,
+        authKeys: Keyset,
+        tunnelingKeys: Keyset,
+        serverAuthKeys: Keyset,
         logMessages: boolean,
     };
 
@@ -857,12 +876,13 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
             Object.assign(responseData, user.registrationData());
 
             if ("challenge" in request.params) {
-                if (this.options.serverAuthKey === undefined) {
-                    return {status: 400, body: "Server does not support server auth"};
+                let serverAuthKey = this.options.serverAuthKeys.get(user.keysname);
+                if (serverAuthKey === undefined) {
+                    return {status: 400, body: "Specified keyname does not allow server auth"};
                 }
                 let challenge = request.params.challenge;
                 let sigBuffer = await crypto.subtle.sign(
-                    "HMAC", await this.options.serverAuthKey.forHMAC(),
+                    "HMAC", await serverAuthKey.forHMAC(),
                     byteSignatureOfRegistration(responseData, challenge)
                 );
                 responseData.signature = toBase64(new Uint8Array(sigBuffer));
@@ -912,13 +932,17 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
         } else if (user !== undefined && request.action === "/deregister") {
             this.removeUser(user);
             return {status: 200, body: "Success"};
-        } else if (this.options.tunnelingKey !== undefined && request.action === "/tunnel") {
+        } else if (user !== undefined && request.action === "/tunnel") {
+            let tunnelingKey = this.options.tunnelingKeys.get(user.keysname);
+            if (tunnelingKey === undefined) {
+                return {status: 400, body: "Specified keyname does not allow tunneling"};
+            }
             let innerRequest = await decryptData(
-                request.body, this.options.tunnelingKey
+                request.body, tunnelingKey
             ) as unknown as GenericRequest;
             let innerResponse = await this.handleRequestPastAuth(innerRequest, user);
             let responseData = await encryptData(
-                innerResponse as unknown as MData, this.options.tunnelingKey
+                innerResponse as unknown as MData, tunnelingKey
             );
             return {status: 200, body: responseData};
         } else {
@@ -931,8 +955,9 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
             console.log(request.method + " " + request.action
                 + "?" + new URLSearchParams(request.params).toString());
         }
+
         let user: TUser | undefined;
-        if (this.options.authKey !== undefined) {
+        if (this.options.authKeys.any()) {
             let response = await this.handleUnauthorizedRequest(request);
             if (response !== null) return response;
 
@@ -944,6 +969,7 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
             if (user === undefined) {
                 return {status: 401, body: "Requested user id not found"};
             }
+
             if (!("mid" in request.params)) {
                 return {status: 400, body: "Message id required"};
             }
@@ -952,6 +978,7 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
                 return {status: 401, body: "Repeat message id is not allowed"};
             }
             user.mids.add(mid);
+
             if (!("signature" in request.params)) {
                 return {status: 401, body: "Message signature is required"};
             }
@@ -960,14 +987,20 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
             if (signature === null) {
                 return {status: 400, body: "Malformed signature"};
             }
+
+            let authKey = this.options.authKeys.get(user.keysname);
+            if (authKey === undefined) {
+                return {status: 400, body: "Specified keyname does not allow authentication"};
+            }
             let success = await crypto.subtle.verify(
-                "HMAC", await this.options.authKey.forHMAC(),
+                "HMAC", await authKey.forHMAC(),
                 new Uint8Array(signature).buffer,
                 byteSignatureOfRequest(request)
             );
             if (!success) {
                 return {status: 401, body: "Invalid signature"};
             }
+
             if ("counter" in request.params) {
                 let counter = parseInt(request.params.counter);
                 if (Number.isNaN(counter)) {
@@ -977,16 +1010,19 @@ export abstract class ServerSynchronizer<TUser extends UserRecord> implements Da
                     return {status: 400, body: "Counter indicates dropped messages"};
                 }
             }
+
             user.onRequest(request);
         }
 
         let response = await this.handleRequestPastAuth(request, user);
         if (user?.wantsServerAuth) {
-            if (this.options.serverAuthKey === undefined) {
-                throw new Error("Cannot provide server auth without key");
+            let serverAuthKey = this.options.serverAuthKeys.get(user.keysname);
+            if (serverAuthKey === undefined) {
+                throw new Error("Specified keyname does not allow server auth");
             }
+
             let signature = await crypto.subtle.sign(
-                "HMAC", await this.options.serverAuthKey.forHMAC(),
+                "HMAC", await serverAuthKey.forHMAC(),
                 byteSignatureOfResponse(response, request.params.mid)
             );
             let isBinBody = response.body instanceof Uint8Array;

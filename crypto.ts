@@ -60,17 +60,45 @@ export class KeyInfo {
     }
 }
 
-export class Keyring {
-    keytexts: Map<string, KeyInfo> = new Map();
+export type KeyAliases = {[oldName: string]: string[]};
 
-    constructor(keys: {[keyName: string]: string}) {
-        for (let [name, keytext] of Object.entries(keys)) {
-            this.keytexts.set(name, new KeyInfo(keytext));
+export class Keyset {
+    keys: Map<string, KeyInfo>;
+
+    static EMPTY = new Keyset(new Map());
+
+    constructor(keys: {[keyName: string]: string} | Map<string, KeyInfo>) {
+        if (keys instanceof Map) {
+            this.keys = keys;
+        } else {
+            this.keys = new Map();
+            for (let [name, keytext] of Object.entries(keys)) {
+                this.keys.set(name, new KeyInfo(keytext));
+            }
         }
     }
 
     get(name: string): KeyInfo | undefined {
-        return this.keytexts.get(name);
+        return this.keys.get(name);
+    }
+
+    any(): boolean {
+        return this.keys.size > 0;
+    }
+
+    subset(names: string[]): Keyset {
+        let keys = this.keys.entries()
+            .filter(([name, key]) => names.includes(name));
+        return new Keyset(new Map(keys));
+    }
+
+    aliased(aliases: KeyAliases, keepRest: boolean=false) {
+        let keys = this.keys.entries().flatMap((
+            ([oldName, key]) => (oldName in aliases)
+                ? aliases[oldName].map(newName => [newName, key] as [string, KeyInfo])
+                : (keepRest ? [[oldName, key] as [string, KeyInfo]] : [])
+        ));
+        return new Keyset(new Map(keys));
     }
 }
 
